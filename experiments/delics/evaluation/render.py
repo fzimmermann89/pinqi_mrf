@@ -18,16 +18,25 @@ def render(root: Path) -> None:
         case = f'case{index:03d}'
         folder = root / case
         meta = json.loads((folder / 'metadata.json').read_text())
-        assert meta['case'] == case and meta['ema'] and meta['spokes'] == 320
-        assert 75 <= meta['epoch'] <= 79 and meta['noise'] == 0.008 and meta['t2_cap_seconds'] is None
+        if meta['case'] != case or not meta['ema'] or meta['spokes'] != 320:
+            raise ValueError(f'{case}: expected the 320-spoke EMA fold export.')
+        if meta['noise'] != 0.008 or meta['t2_cap_seconds'] is not None:
+            raise ValueError(f'{case}: expected noise RMS 0.008 and no T2 cap.')
+        epoch = meta['epoch']
+        if 'expected_final_epoch' in meta:
+            final = meta['expected_final_epoch']
+            valid_epoch = epoch == final or (meta.get('incomplete') and 0 <= epoch < final)
+        else:
+            valid_epoch = 75 <= epoch <= 79  # Archived thesis exports predate the final epoch field.
+        if not valid_epoch:
+            raise ValueError(f'{case}: inconsistent epoch metadata.')
         metadata.append(meta)
         with (folder / 'metrics.csv').open() as stream:
             fold = list(csv.DictReader(stream))
         expected = {(case, str(z), par, method) for z in range(7, 37) for par in ('t1', 't2') for method in METHODS}
-        assert (
-            len(fold) == len(expected)
-            and {(r['case'], r['slice'], r['parameter'], r['method']) for r in fold} == expected
-        )
+        keys = {(r['case'], r['slice'], r['parameter'], r['method']) for r in fold}
+        if len(fold) != len(expected) or keys != expected:
+            raise ValueError(f'{case}: missing, duplicate, or unexpected scores.')
         rows.extend(fold)
         for par in ('t1', 't2'):
             for method in METHODS:
@@ -35,7 +44,8 @@ def render(root: Path) -> None:
                     key: [float(r[key]) for r in fold if r['parameter'] == par and r['method'] == method]
                     for key, _ in METRICS
                 }
-                assert all(len(v) == 30 and np.isfinite(v).all() for v in values.values())
+                if not all(np.isfinite(v).all() for v in values.values()):
+                    raise ValueError(f'{case}: nonfinite {method} {par} scores.')
                 subjects.append(
                     dict(
                         case=case, parameter=par, method=method, **{key: float(np.mean(v)) for key, v in values.items()}

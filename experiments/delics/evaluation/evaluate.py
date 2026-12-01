@@ -20,7 +20,8 @@ def fold_settings(case: str, config: Path) -> tuple[int, int]:
     data = settings['data']
     if data['val_case_ids'] != [case] or case in data['train_case_ids']:
         raise ValueError(f'{config} does not describe the {case} holdout.')
-    return int(settings['seed_everything']), int(settings['trainer']['max_epochs']) - 1
+    seed = settings.get('seed_everything')
+    return int(seed if seed is not None else 42), int(settings['trainer']['max_epochs']) - 1
 
 
 def evaluate(
@@ -54,7 +55,7 @@ def evaluate(
     torch.set_float32_matmul_precision('high')
     model = (
         SupervisedModule.load_from_checkpoint(
-            checkpoint, map_location='cpu', weights_only=False, reference_dictionary=dictionary
+            checkpoint, map_location='cpu', weights_only=False, reference_dictionary=dictionary, initial_checkpoint=None
         )
         .cuda()
         .eval()
@@ -65,6 +66,8 @@ def evaluate(
         case=case,
         checkpoint=str(checkpoint),
         epoch=epoch,
+        expected_final_epoch=final_epoch,
+        incomplete=epoch != final_epoch,
         global_step=global_step,
         ema=model.hparams.ema_eval,
         spokes=model.hparams.n_timepoints,
@@ -76,12 +79,17 @@ def evaluate(
     dataset = DelicsRadialDataset(
         radial, case_ids=[case], slice_trim=(7, 3), delics_noise_std=0.008, include_references=True
     )
-    assert [z for _, z in dataset.samples] == list(range(7, 37))
+    if [z for _, z in dataset.samples] != list(range(7, 37)):
+        raise ValueError(f'{case}: expected the 30 retained evaluation slices.')
     rows = []
     example_slice = {0: 20, 3: 15, 4: 25}.get(index)
     for item in dataset:
         z = int(item['slice_index'])
         batch = {k: v[None].cuda() for k, v in item.items()}
+        is_example = z == example_slice
+        if is_example:
+            maps = {'mask': model._head_mask(item['reference_m0']).squeeze().numpy()}
+            example_scores = {}
         with torch.no_grad():
             pinqi, cg = model.reconstruct_full_kspace(batch['kspace'])
             ref_t1 = batch['reference_t1'][:, None, None]
@@ -107,22 +115,18 @@ def evaluate(
                         hfen=float(getattr(scores, prefix + 'hfen')),
                         mae_ms=1000 * float(getattr(scores, prefix + 'mae')),
                     )
-                    assert np.isfinite([row[k] for k in ('ssim', 'hfen', 'mae_ms')]).all()
+                    if not np.isfinite([row[k] for k in ('ssim', 'hfen', 'mae_ms')]).all():
+                        raise ValueError(f'{case}, slice {z}: nonfinite {method} {name} score.')
                     rows.append(row)
-            if z == example_slice:
-                maps = {'mask': model._head_mask(item['reference_m0']).squeeze().numpy()}
-                example_scores = {}
-                for name, ref, base, pred, display in (
-                    ('t1', ref_t1, cg_times[0], pinqi_times[0], (0, 2)),
-                    ('t2', ref_t2, cg_times[1], pinqi_times[1], (0, 0.2)),
-                ):
-                    scores = model._evaluate_relaxation_time_validation(ref, base, pred, mask, display)
+                    if is_example:
+                        example_scores[f'{name}_{method}'] = {
+                            'mae': float(getattr(scores, prefix + 'mae')),
+                            'ssim': row['ssim'],
+                            'hfen': row['hfen'],
+                        }
+                if is_example:
                     for method, value in (('ref', ref), ('cg', base), ('pinqi', pred)):
                         maps[f'{name}_{method}'] = value.squeeze().cpu().numpy()
-                    for method, prefix in (('cg', 'baseline_'), ('pinqi', '')):
-                        example_scores[f'{name}_{method}'] = {
-                            metric: float(getattr(scores, prefix + metric)) for metric in ('mae', 'ssim', 'hfen')
-                        }
         if (z - 6) % 10 == 0:
             print(case, 'epoch', meta['epoch'], z - 6, '/30', flush=True)
     with TemporaryDirectory(dir=root) as temporary:

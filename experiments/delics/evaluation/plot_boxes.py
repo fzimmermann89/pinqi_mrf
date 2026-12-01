@@ -1,7 +1,6 @@
 """Render subject-level DELICS boxplots in the established thesis style."""
 
 import csv
-from pathlib import Path
 
 import matplotlib
 
@@ -11,7 +10,6 @@ import numpy as np
 from matplotlib.cbook import boxplot_stats
 from matplotlib.ticker import MaxNLocator
 
-ROOT = Path(__file__).resolve().parent
 METHODS = ('cg', 'pinqi')
 LABELS = ('Subspace-CG + dictionary', 'PINQI MRF')
 COLORS = ('#B7B7B7', '#567BB5')
