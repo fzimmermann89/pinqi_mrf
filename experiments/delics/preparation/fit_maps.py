@@ -50,7 +50,10 @@ def main() -> None:
         torch.from_numpy(x.copy()).to(device)
         for x in np.meshgrid(dictionary['T1'].ravel() / 1000, dictionary['T2'].ravel() / 1000, indexing='ij')
     )
-    fingerprints = torch.from_numpy(dictionary['I_two'].reshape(-1, 500).copy()).to(device)
+    signals = dictionary['I_two']
+    if signals.shape != (dictionary['T1'].size, dictionary['T2'].size, 1, 500):
+        raise ValueError(f'Unexpected fingerprint table shape: {signals.shape}.')
+    fingerprints = torch.as_tensor(signals.reshape(-1, 500).copy(), device=device, dtype=torch.complex64)
     norms = torch.linalg.vector_norm(fingerprints, dim=1)
     if not torch.isfinite(fingerprints).all() or (norms <= 0).any():
         raise ValueError('Dictionary contains nonfinite or zero fingerprints')
@@ -90,6 +93,7 @@ def main() -> None:
         mask_map = target.create_dataset('mask', shape, dtype='bool')
         residual_map = target.create_dataset('relative_fit_residual', shape, dtype='float32')
         csm_map = target.create_dataset('csm', (shape[0], 8, 1, *shape[-2:]), dtype='complex64')
+        compression_map = target.create_dataset('compression', (shape[0], 8, slices.shape[2]), dtype='complex64')
         # reference_m0 = slab_scale * fitted M0. Multiply the source frames of a slab by the same
         # factor (e.g. before simulating k-space) to keep frames and M0 consistent.
         slab_scale = target.create_dataset('slab_scale', (shape[0],), dtype='float64')
@@ -98,7 +102,8 @@ def main() -> None:
             frames = torch.as_tensor(slab, device=device)
             if not torch.isfinite(frames).all():
                 raise ValueError(f'Nonfinite image values on slab {z}')
-            frames, _ = compress_coils(frames)
+            frames, compression = compress_coils(frames)
+            compression_map[z] = compression.cpu().resolve_conj().numpy()
             mask, _ = create_mask(frames.squeeze(2))
             csm, valid = estimate_csm(frames.squeeze(2))
             if mask.any() and not valid:

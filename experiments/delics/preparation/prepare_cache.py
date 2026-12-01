@@ -11,7 +11,7 @@ import torch
 
 from pinqi_mrf.acquisition import create_radial_trajectory
 from pinqi_mrf.prepare_delics_frames import save_slice
-from pinqi_mrf.prepare_delics_kspace import compress_coils, create_output_file, write_trajectory_and_dcf
+from pinqi_mrf.prepare_delics_kspace import create_output_file, write_trajectory_and_dcf
 
 
 def prepare(case: str, source_folder: Path, output: Path) -> None:
@@ -33,6 +33,7 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
         if source.attrs['dictionary_sha256'] != reference.attrs['dictionary_sha256']:
             raise ValueError('Frame/reference dictionaries differ.')
         np.testing.assert_array_equal(source['slab_indices'][:], reference['slab_indices'][:])
+        has_compression = 'compression' in reference
     radial_path = output / 'radial' / f'delics_radial_{case}.h5'
     frame_path = output / 'frames' / f'{case}-t352-c8.h5'
     if radial_path.exists() and frame_path.exists():
@@ -44,6 +45,8 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
         return
     if radial_path.exists() or frame_path.exists():
         raise FileExistsError(f'Partial case outputs exist for {case}; preserve and inspect them.')
+    if not has_compression:
+        raise ValueError('Refit the reference maps to save their coil compression before building new caches.')
     for path in (radial_path, frame_path):
         path.parent.mkdir(parents=True, exist_ok=True)
     acquisition = create_radial_trajectory(n_spokes=352, n_readout_samples=256)
@@ -89,10 +92,11 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
         target.create_dataset('slab_indices', data=reference['slab_indices'][:])
         cached.attrs.update(reference_file=str(reference_path), n_timepoints=352, n_coils=8)
         for z in range(n_slabs):
-            # Match the full-frame PCA convention used when fitting the new references.
-            frames = torch.as_tensor(source['slices'][z], device=device)
-            frames, compression = compress_coils(frames)
-            frames = frames[:352].squeeze(2).mul_(float(reference['slab_scale'][z]))
+            # Reuse the fitted reference's coil basis, including its complex phase.
+            frames = torch.as_tensor(source['slices'][z, :352], device=device)
+            compression = torch.as_tensor(reference['compression'][z], device=device, dtype=frames.dtype)
+            frames = torch.einsum('oc,tczyx->tozyx', compression, frames).squeeze(2)
+            frames.mul_(float(reference['slab_scale'][z]))
             if not torch.isfinite(frames).all():
                 raise ValueError(f'Nonfinite scaled frames: {case}, slab {z}')
             kspace = nufft(frames[:, :, None])[0]

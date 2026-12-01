@@ -49,6 +49,15 @@ parser.add_argument('--n_iterations', type=int, default=40)
 
 args = parser.parse_args()
 
+# Check provenance before starting the expensive reconstruction.
+mrpro_source = Path(mrpro.__file__).resolve().parent
+try:
+    mrpro_commit = subprocess.check_output(
+        ['git', '-C', str(mrpro_source), 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL
+    ).strip()
+except subprocess.CalledProcessError:
+    raise SystemExit('Install MRpro from the pinned source checkout before reconstructing.') from None
+
 input_path = args.input_path
 output_path = args.output_path
 lambda_perp = args.lambda_perp
@@ -614,9 +623,7 @@ with h5py.File(partial_file, 'x') as f:
     f.attrs['command'] = json.dumps(sys.argv)
     f.attrs['source_sha256'] = source_sha256
     f.attrs['torch_version'] = str(torch.__version__)
-    f.attrs['mrpro_commit'] = subprocess.check_output(
-        ['git', '-C', str(Path(mrpro.__file__).parent), 'rev-parse', 'HEAD'], text=True
-    ).strip()
+    f.attrs['mrpro_commit'] = mrpro_commit
     f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
     f.attrs['preceding_trains_in_dictionary'] = 2
     with dictionary_path.open('rb') as stream:
