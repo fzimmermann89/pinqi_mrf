@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -38,12 +39,17 @@ def evaluate(
     if checkpoint.name != 'last.ckpt':
         raise ValueError('Evaluate the last checkpoint rather than a checkpoint ranked on the held-out subject.')
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    split = state.get('SupervisedDataModule') or state.get('datamodule_hyper_parameters')
+    if split and 'val_case_ids' in split and (list(split['val_case_ids']) != [case] or case in split['train_case_ids']):
+        raise ValueError(f'The checkpoint did not hold out {case}.')
     epoch, global_step = state['epoch'], state['global_step']
     del state
     if epoch != final_epoch and not (allow_incomplete and 0 <= epoch < final_epoch):
         raise ValueError(f'{case}: expected final epoch {final_epoch}, got {epoch}.')
     output = root / case
-    output.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        raise FileExistsError(f'{output} already exists. Choose a new results directory.')
+    root.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(3)
     torch.set_float32_matmul_precision('high')
     model = (
@@ -117,15 +123,20 @@ def evaluate(
                         example_scores[f'{name}_{method}'] = {
                             metric: float(getattr(scores, prefix + metric)) for metric in ('mae', 'ssim', 'hfen')
                         }
-                np.savez_compressed(output / 'example.npz', **maps)
-                (output / 'example.json').write_text(json.dumps(example_scores, indent=2))
         if (z - 6) % 10 == 0:
             print(case, 'epoch', meta['epoch'], z - 6, '/30', flush=True)
-    with (output / 'metrics.csv').open('w') as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-    (output / 'metadata.json').write_text(json.dumps(meta, indent=2))
+    with TemporaryDirectory(dir=root) as temporary:
+        pending = Path(temporary) / case
+        pending.mkdir()
+        with (pending / 'metrics.csv').open('w') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        if example_slice is not None:
+            np.savez_compressed(pending / 'example.npz', **maps)
+            (pending / 'example.json').write_text(json.dumps(example_scores, indent=2))
+        (pending / 'metadata.json').write_text(json.dumps(meta, indent=2))
+        pending.rename(output)
 
 
 if __name__ == '__main__':

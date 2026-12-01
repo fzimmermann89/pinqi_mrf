@@ -62,7 +62,7 @@ def boxes(subjects, output):
                     [s],
                     positions=[pos],
                     widths=0.2,
-                    orientation='horizontal',
+                    vert=False,
                     patch_artist=True,
                     manage_ticks=False,
                     boxprops=dict(facecolor=color, edgecolor='#686868', linewidth=0.65),

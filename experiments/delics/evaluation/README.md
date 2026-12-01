@@ -20,3 +20,5 @@ each subject, and writes the boxplots and slice comparison to `results/`.
 Evaluation checks the fold against the run's saved `config.yaml`. If it
 was archived separately, point to it with `--fold-config`.
 Use `--allow-incomplete` only to replay the historical interrupted folds.
+For a repeat evaluation, use a fresh results directory. Each subject is
+written only after inference finishes.
