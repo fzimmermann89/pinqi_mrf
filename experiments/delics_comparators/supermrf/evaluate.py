@@ -10,9 +10,9 @@ from typing import Literal
 
 import h5py
 import torch
+from supermrf import SuperMRFModule
 
 from pinqi_mrf.data import DelicsRadialDataset
-from supermrf import SuperMRFModule
 
 
 def evaluate(

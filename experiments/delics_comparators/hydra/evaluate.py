@@ -13,10 +13,10 @@ import mr2
 import torch
 import yaml
 from hydra_mrf import HydraMapper, low_rank_restoration
-from pinqi_mrf.supervised import SupervisedModule
 
 from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.pinqi import PINQI
+from pinqi_mrf.supervised import SupervisedModule
 from pinqi_mrf.train import T1_DISPLAY_RANGE, T2_DISPLAY_RANGE
 
 

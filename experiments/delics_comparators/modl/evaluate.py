@@ -9,11 +9,11 @@ from pathlib import Path
 
 import h5py
 import torch
-from pinqi_mrf.supervised import SupervisedModule
 from subspace_modl import MoDLModule
 
 from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.pinqi import PINQI
+from pinqi_mrf.supervised import SupervisedModule
 
 
 def evaluate(

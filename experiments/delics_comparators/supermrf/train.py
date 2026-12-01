@@ -6,10 +6,10 @@ import torch
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.cli import LightningArgumentParser, LightningCLI
 from lightning.pytorch.loggers import WandbLogger
+from supermrf import SuperMRFModule
 
 from pinqi_mrf.cli import CheckpointDirSaveConfigCallback  # also sets the shared process environment
 from pinqi_mrf.supervised import SupervisedDataModule
-from supermrf import SuperMRFModule
 
 
 class SuperMRFCLI(LightningCLI):

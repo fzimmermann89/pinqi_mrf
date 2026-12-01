@@ -18,11 +18,11 @@ import lightning.pytorch as pl
 import mr2
 import torch
 from lightning.pytorch.core.optimizer import LightningOptimizer
-from pinqi_mrf.delics_frames import DelicsFrameBatch, _draw_transform, _warp
-from pinqi_mrf.supervised import SupervisedModule
 
 from pinqi_mrf.data import BatchType
+from pinqi_mrf.delics_frames import DelicsFrameBatch, _draw_transform, _warp
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
+from pinqi_mrf.supervised import SupervisedModule
 
 
 class BlochDecoder(torch.nn.Module):

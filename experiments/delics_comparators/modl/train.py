@@ -6,8 +6,9 @@ os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
 
 import torch
 from lightning.pytorch.cli import LightningCLI
-from pinqi_mrf.supervised import SupervisedDataModule
 from subspace_modl import MoDLModule
+
+from pinqi_mrf.supervised import SupervisedDataModule
 
 
 def main() -> None:

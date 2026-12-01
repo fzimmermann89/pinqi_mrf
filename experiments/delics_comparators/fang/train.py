@@ -3,6 +3,7 @@
 import torch
 from fang import FangModule
 from lightning.pytorch.cli import LightningCLI
+
 from pinqi_mrf.supervised import SupervisedDataModule
 
 if __name__ == '__main__':

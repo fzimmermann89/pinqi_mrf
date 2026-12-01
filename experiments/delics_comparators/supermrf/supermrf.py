@@ -431,6 +431,15 @@ class SuperMRFModule(BaseModule):
         )
         prefix = f'val_{dataloader_idx}'
         metrics = self.parameter_validation_metrics(prefix, result)
+        for name, scores in (('t1', result.t1), ('t2', result.t2)):
+            self.log(
+                f'{prefix}/hfen_{name}',
+                scores.hfen if scores.hfen_count else scores.hfen.new_zeros(()),
+                on_epoch=True,
+                sync_dist=True,
+                batch_size=scores.hfen_count,
+                add_dataloader_idx=False,
+            )
         self.log_dict(
             {key: value for key, value in metrics.items() if 'baseline' not in key},
             on_epoch=True,
