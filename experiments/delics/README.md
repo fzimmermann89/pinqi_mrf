@@ -1,0 +1,30 @@
+# DELICS leave-one-out reconstruction
+
+The base config uses the first 320 spokes, eight virtual coils, ten subspace coefficients,
+four PINQI iterations and a 360 × 220 log-spaced dictionary. The reference dictionary
+contains the acquired train after two preparatory trains. Training uses DELICS only, with
+eight slabs per update, on-the-fly frame augmentation and noise with complex RMS sampled
+from 0.002 to 0.01. Validation uses deterministic noise at 0.008 RMS, trims seven inferior
+and three superior slices per case and scores against the fitted 3D reference maps.
+
+Each fold holds out one of case000–case009. The held-out case is used to report the
+fold's result, so use the final EMA checkpoint rather than choosing an epoch on it.
+The base config uses OneCycle; `warmup-constant.yaml` selects the warmup and constant
+learning rate comparison. Both share the same data and split.
+
+From the repository root, set these paths to the prepared data and dictionary:
+
+```sh
+export DELICS_CACHE=/path/to/prepared-delics
+export DELICS_DICTIONARY=/path/to/dictionary-two.mat
+sbatch experiments/delics/slurm/train.slurm case000
+bash experiments/delics/slurm/submit-loo.sh -c experiments/delics/warmup-constant.yaml
+```
+
+The cache holds `frames/caseNNN-t352-c8.h5` and `radial/delics_radial_caseNNN.h5`.
+The original cache retains 352 frames; the 320-spoke recipe reads only the prefix.
+The launcher stages the fold on node-local storage when it is available. Set
+`PINQI_PYTHON` if the training environment is not `.venv`. W&B defaults to offline;
+on the cluster, opt in with `WANDB_MODE=online` and set `PINQI_PROXYCHAINS_DIR`
+to the copied proxy directory if needed. The legacy proxy setup was used with W&B
+0.20.1. Pass any ablation overlay after the base and split to change one model option.

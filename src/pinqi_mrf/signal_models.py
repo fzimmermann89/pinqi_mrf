@@ -1,8 +1,11 @@
 """Signal models for PINQI-MRF development."""
 
+from pathlib import Path
+
 import einops
 import mr2
 import torch
+from scipy.io import loadmat
 
 from pinqi_mrf.parameters import LogRelaxationTransform
 
@@ -117,3 +120,36 @@ class SubspaceLookup(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
         (coefficients,) = self.lookup(*parameters)
         m0 = mr2.utils.unsqueeze_at(m0, dim=min(1, m0.ndim), n=coefficients.ndim - 1 - m0.ndim)
         return (m0 * coefficients,)
+
+
+class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch.Tensor]):
+    """Interpolate the corrected 500-frame DELICS dictionary in physical seconds.
+
+    The table contains the acquired train after two preceding RF trains, with
+    the timing and flip angles from the released sequence. This model is only
+    used to build the usual normalized-log subspace lookup at initialization.
+    """
+
+    def __init__(self, path: Path) -> None:
+        """Load the reference dictionary without changing its sequence history."""
+        super().__init__()
+        data = loadmat(path, variable_names=['T1', 'T2', 'I_two'])
+        self.register_buffer('t1', torch.from_numpy(data['T1'].ravel().copy()).float() / 1000)
+        self.register_buffer('t2', torch.from_numpy(data['T2'].ravel().copy()).float() / 1000)
+        self.register_buffer('signals', torch.from_numpy(data['I_two'][:, :, 0].copy()).to(torch.complex64))
+
+    def forward(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> tuple[torch.Tensor]:
+        """Interpolate neighbouring physical entries and apply complex M0."""
+        t1, t2 = torch.broadcast_tensors(t1, t2)
+        t1, t2 = t1.clamp(self.t1[0], self.t1[-1]), t2.clamp(self.t2[0], self.t2[-1])
+        i = torch.searchsorted(self.t1, t1.contiguous()).clamp(1, len(self.t1) - 1)
+        j = torch.searchsorted(self.t2, t2.contiguous()).clamp(1, len(self.t2) - 1)
+        a = ((t1 - self.t1[i - 1]) / (self.t1[i] - self.t1[i - 1]))[..., None]
+        b = ((t2 - self.t2[j - 1]) / (self.t2[j] - self.t2[j - 1]))[..., None]
+        signal = (
+            (1 - a) * (1 - b) * self.signals[i - 1, j - 1]
+            + a * (1 - b) * self.signals[i, j - 1]
+            + (1 - a) * b * self.signals[i - 1, j]
+            + a * b * self.signals[i, j]
+        )
+        return (m0 * signal.movedim(-1, 0),)

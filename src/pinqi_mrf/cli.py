@@ -4,6 +4,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, ClassVar
+from uuid import uuid4
 
 os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
 os.environ['OMP_NUM_THREADS'] = '1'
@@ -23,6 +24,7 @@ from lightning.pytorch.loggers import WandbLogger
 from pinqi_mrf.data import FineTuneDataModule, PretrainDataModule
 from pinqi_mrf.finetune import FineTuneModule
 from pinqi_mrf.pretrain import PretrainModule
+from pinqi_mrf.supervised import SupervisedDataModule, SupervisedModule
 from pinqi_mrf.train import LogLambdasCallback
 
 matplotlib.use('Agg')
@@ -54,6 +56,7 @@ class PinqiLightningCLI(LightningCLI):
 
     command_classes: ClassVar[dict[str, tuple[type[pl.LightningModule], type[pl.LightningDataModule]]]] = {
         'pretrain': (PretrainModule, PretrainDataModule),
+        'supervised': (SupervisedModule, SupervisedDataModule),
         'finetune': (FineTuneModule, FineTuneDataModule),
     }
     fit_skip: ClassVar[set[str]] = {'model', 'train_dataloaders', 'val_dataloaders', 'datamodule'}
@@ -71,13 +74,15 @@ class PinqiLightningCLI(LightningCLI):
     ) -> LightningArgumentParser:
         """Prepare regime-specific model and data arguments for custom subcommands."""
         model_class, datamodule_class = self.command_classes[subcommand]
-        original_model_class, self._model_class = self._model_class, model_class  # type:ignore[has-type]
-        original_datamodule_class, self._datamodule_class = self._datamodule_class, datamodule_class  # type:ignore[has-type]
+        original_model_class, self._model_class = self._model_class, model_class
+        original_datamodule_class, self._datamodule_class = self._datamodule_class, datamodule_class
         try:
             parser = super()._prepare_subcommand_parser(klass, subcommand, **kwargs)
         finally:
             self._model_class = original_model_class
             self._datamodule_class = original_datamodule_class
+        if subcommand == 'supervised':
+            parser.link_arguments('data.brainweb_loss_weight', 'model.brainweb_loss_weight', apply_on='instantiate')
         if subcommand == 'pretrain':
             parser.link_arguments('data.n_coils', 'model.n_coils', apply_on='instantiate')
             parser.link_arguments('data.size', 'model.image_size', apply_on='instantiate')
@@ -102,11 +107,14 @@ class PinqiLightningCLI(LightningCLI):
 
     def before_instantiate_classes(self) -> None:
         """Configure logging and checkpointing before Trainer instantiation."""
-        if self.subcommand not in {'pretrain', 'finetune'}:
+        if self.subcommand not in {'pretrain', 'finetune', 'supervised'}:
             return
 
         config = getattr(self.config, self.subcommand)
         run_id = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+        if self.subcommand == 'supervised':
+            run_id = f'{run_id}-{uuid4().hex[:8]}'
+        run_id = os.environ.get('WANDB_RUN_ID', run_id)
         checkpoint_name = config.checkpoint_name or config.run_name or run_id
         run_dir = Path(config.checkpoint_dir) / checkpoint_name
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -114,6 +122,7 @@ class PinqiLightningCLI(LightningCLI):
         config.trainer.default_root_dir = str(run_dir)
         logger_kwargs: dict[str, Any] = {
             'id': run_id,
+            'resume': os.environ.get('WANDB_RESUME', 'allow'),
             'project': config.project,
             'log_model': False,
             'save_dir': 'logs',
@@ -125,6 +134,17 @@ class PinqiLightningCLI(LightningCLI):
         if self.subcommand == 'pretrain':
             checkpoint_callback = ModelCheckpoint(
                 monitor='val_0/loss',
+                mode='min',
+                save_top_k=2,
+                dirpath=str(run_dir),
+                filename='{epoch:02d}-{step:06d}',
+                auto_insert_metric_name=False,
+                save_last=True,
+                save_on_train_epoch_end=False,
+            )
+        elif self.subcommand == 'supervised':
+            checkpoint_callback = ModelCheckpoint(
+                monitor='val_0/rmse_t1',
                 mode='min',
                 save_top_k=2,
                 dirpath=str(run_dir),
@@ -166,6 +186,23 @@ class PinqiTrainer(pl.Trainer):
         ckpt_path: str | Path | None = None,
     ) -> None:
         """Run BrainWeb pretraining."""
+        self.fit(
+            model,
+            train_dataloaders=train_dataloaders,
+            val_dataloaders=val_dataloaders,
+            datamodule=datamodule,
+            ckpt_path=ckpt_path,
+        )
+
+    def supervised(
+        self,
+        model: pl.LightningModule,
+        train_dataloaders: object | None = None,
+        val_dataloaders: object | None = None,
+        datamodule: pl.LightningDataModule | None = None,
+        ckpt_path: str | Path | None = None,
+    ) -> None:
+        """Train supervised DELICS reconstruction from random weights."""
         self.fit(
             model,
             train_dataloaders=train_dataloaders,

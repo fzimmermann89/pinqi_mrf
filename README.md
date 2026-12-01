@@ -2,6 +2,9 @@
 
 PINQI for magnetic resonance fingerprinting experiments.
 
+The [DELICS experiment](experiments/delics/README.md) contains the 320-spoke
+recipe, leave-one-subject-out splits and Slurm commands.
+
 The overlays in `configs/ablations/` each change one model setting. Pass one
 overlay after the base training config so that the data and training settings
 stay the same:

@@ -7,10 +7,12 @@ name = "pinqi-mrf"
 version = "0.1.0"
 description = "PINQI experiments for magnetic resonance fingerprinting."
 readme = "README.md"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.11,<3.14"
 dependencies = [
+    "cmap>=0.3.0",
     "einops>=0.7.0",
     "h5py>=3.10",
+    "jsonargparse[signatures]>=4.27.7",
     "lightning>=2.4",
     "matplotlib>=3.8",
     "mrtwo",
