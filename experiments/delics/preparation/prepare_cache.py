@@ -22,9 +22,10 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
     radial_path = output / 'radial' / f'delics_radial_{case}.h5'
     frame_path = output / 'frames' / f'{case}-t352-c8.h5'
     if radial_path.exists() and frame_path.exists():
-        with h5py.File(radial_path) as cached:
-            if not cached.attrs.get('complete', False) or cached.attrs['reference_file'] != str(reference_path):
-                raise ValueError(f'Incompatible existing output: {radial_path}')
+        for path in (radial_path, frame_path):
+            with h5py.File(path) as cached:
+                if not cached.attrs.get('complete', False) or cached.attrs.get('reference_file') != str(reference_path):
+                    raise ValueError(f'Incompatible existing output: {path}')
         logging.info('%s: already prepared', case)
         return
     if radial_path.exists() or frame_path.exists():

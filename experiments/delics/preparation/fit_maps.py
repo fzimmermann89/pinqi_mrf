@@ -66,7 +66,7 @@ def main() -> None:
         target.attrs['dictionary'] = str(args.dictionary) + ':I_two'
         with args.dictionary.open('rb') as stream:
             dictionary_sha256 = hashlib.file_digest(stream, 'sha256').hexdigest()
-        if dictionary_sha256 != source.attrs.get('dictionary_sha256', dictionary_sha256):
+        if dictionary_sha256 != source.attrs['dictionary_sha256']:
             raise ValueError('Reconstruction and fitting dictionaries differ')
         target.attrs['dictionary_sha256'] = dictionary_sha256
         target.attrs['source_sha256'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -105,7 +105,10 @@ def main() -> None:
             combined = (frames * weights).sum(dim=1).flatten(1)
             coefficients, index, residuals = fit_signal(fingerprints, norms, matched_filter, combined)
             magnitude = coefficients.abs().reshape(shape[-2:]).cpu().numpy()
-            scale = 1 / np.percentile(magnitude[mask] if mask.any() else magnitude, 95)
+            amplitude_p95 = np.percentile(magnitude[mask] if mask.any() else magnitude, 95)
+            if not np.isfinite(amplitude_p95) or amplitude_p95 <= 0:
+                raise ValueError(f'Cannot normalize M0 on slab {z}: p95 is {amplitude_p95}.')
+            scale = 1 / amplitude_p95
             slab_scale[z] = scale
             m0[z] = (scale * coefficients).reshape(shape[-2:]).cpu().numpy()
             t1_map[z] = t1.flatten()[index].reshape(shape[-2:]).cpu().numpy()
