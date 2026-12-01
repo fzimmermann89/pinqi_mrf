@@ -14,7 +14,7 @@ python -m pinqi_mrf.saturation_recovery train modl --brainweb /path/to/brainweb 
 
 The fixed recipe uses 80 epochs, batches of 8, AdamW, 20% warmup and cosine decay. End-to-end methods use T1 L1 + 0.1 SSIM, complex M0 loss weight 0.3 and auxiliary image MSE weight 0.1; earlier PINQI parameter estimates receive weight 0.05. The image-only model uses complex image L1 + 0.1 magnitude SSIM; fitting never enters its training loss. The default network learning rate is 4e-4 for the end-to-end methods, 8e-4 for image-only MoDL. `--learning-rate 8e-4` selects the higher-rate MoDL dictionary variant. Strengths use 2e-3. PINQI L-BFGS recomputes network activations during backward, preserving batch size 8 on the A6000. Change `--seed` for repeats; `--resume path/to/last.ckpt` restores full training state. CSV logging is always enabled; `--wandb` adds W&B (`WANDB_MODE=offline` is supported).
 
-`checkpoints/last.ckpt` contains the final full training state; `best-mae.ckpt` contains the best validation-MAE state. Evaluation is separate, so checkpoints can be selected without using test results:
+`checkpoints/last.ckpt` contains the final full training state; `best-mae.ckpt` contains the best validation-MAE state. Resume in the same output directory with the original epoch and batch settings, since OneCycleLR restores the original step budget. Each resume writes a new CSV log version. Evaluation is separate, so checkpoints can be selected without using test results:
 
 ```sh
 python -m pinqi_mrf.saturation_recovery evaluate --brainweb /path/to/brainweb --checkpoint runs/modl/checkpoints/last.ckpt --output runs/modl/test.csv
@@ -31,4 +31,8 @@ The CSV `slice_index` is the per-subject loader index, not the anatomical slice 
 
 ## MR2 dependency
 
-MR2 is declared under its distribution name `mrtwo` and imported as `mr2`. Current checks use the local MR2 research checkout, including unpublished spherical-harmonic phantom helpers and optimizer changes. A clean released MR2 installation is not yet sufficient. Those MR2 changes need to be published and pinned before this experiment has a reproducible installation; this package does not vendor them.
+This experiment needs MR2's stage-conditioning fix. With `mrtwo==0.261029`, the U-Net silently ignores the stage embeddings. Install the tested upstream revision in the experiment environment:
+
+```sh
+python -m pip install 'mrtwo @ git+https://github.com/fzimmermann89/mr2.git@ebdda63ffd955d4e966b2118557c544018df2e9b'
+```

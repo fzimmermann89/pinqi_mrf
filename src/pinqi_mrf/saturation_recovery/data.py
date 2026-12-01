@@ -233,15 +233,18 @@ class BrainWebData(pl.LightningDataModule):
                 target.symlink_to(source)
         return SaturationRecoveryDataset(folder, train=split == 'train', step=step)
 
-    def setup(self, stage: str) -> None:
+    def setup(self, stage: str | None = None) -> None:
         """Create the fixed subject splits."""
-        if stage == 'fit':
+        if stage in (None, 'fit'):
             self.train_dataset = self.dataset('train', SUBJECTS['train'], 1)
+        if stage in (None, 'fit', 'validate'):
             self.validation_dataset = self.dataset('validation', SUBJECTS['validation'], 10)
-        if stage == 'test':
+        if stage in (None, 'test'):
             self.test_datasets = [self.dataset(subject, (subject,), 5) for subject in SUBJECTS['test']]
 
-    def loader(self, dataset: SaturationRecoveryDataset, train: bool = False) -> torch.utils.data.DataLoader:
+    def loader(
+        self, dataset: SaturationRecoveryDataset, *, train: bool = False, persistent: bool = False
+    ) -> torch.utils.data.DataLoader:
         """Stack acquisitions after the delay dimension; shuffle training only."""
         return torch.utils.data.DataLoader(
             dataset,
@@ -252,16 +255,16 @@ class BrainWebData(pl.LightningDataModule):
             collate_fn=collate,
             pin_memory=True,
             multiprocessing_context='spawn' if self.workers else None,
-            persistent_workers=self.workers > 0,
+            persistent_workers=persistent and self.workers > 0,
         )
 
     def train_dataloader(self) -> torch.utils.data.DataLoader:
         """Return random training draws."""
-        return self.loader(self.train_dataset, True)
+        return self.loader(self.train_dataset, train=True, persistent=True)
 
     def val_dataloader(self) -> torch.utils.data.DataLoader:
         """Return the fixed validation draws."""
-        return self.loader(self.validation_dataset)
+        return self.loader(self.validation_dataset, persistent=True)
 
     def test_dataloader(self) -> list[torch.utils.data.DataLoader]:
         """Return one fixed loader per test subject."""

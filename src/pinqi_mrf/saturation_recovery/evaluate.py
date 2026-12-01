@@ -19,11 +19,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--output', type=Path, required=True, help='Output CSV path.')
     parser.add_argument('--checkpoint', type=Path, help='Omit for the CG + dictionary baseline.')
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args(argv)
     pl.seed_everything(0, workers=True)
     torch.set_float32_matmul_precision('high')
-    device = torch.device('cuda')
-    model = Experiment.load_from_checkpoint(args.checkpoint).model.to(device).eval() if args.checkpoint else None
+    device = torch.device(args.device)
+    model = (
+        Experiment.load_from_checkpoint(args.checkpoint, map_location=device).model.to(device).eval()
+        if args.checkpoint
+        else None
+    )
     data = BrainWebData(args.brainweb, batch_size=1, workers=args.workers)
     data.setup('test')
     rows = []
@@ -41,12 +46,14 @@ def main(argv: list[str] | None = None) -> None:
                     **{name: float(value[0]) for name, value in scores.items()},
                 }
             )
+    if not rows:
+        raise ValueError('No BrainWeb test slices were evaluated.')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    for name in scores:
+    for name in (key for key in rows[0] if key not in ('subject', 'slice_index')):
         mean = torch.tensor([row[name] for row in rows]).nanmean()
         print(f'{name}: {mean:.6f}')  # noqa: T201
 

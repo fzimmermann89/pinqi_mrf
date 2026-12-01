@@ -43,8 +43,15 @@ class Experiment(pl.LightningModule):
         t1_error = (t1 - sample['t1'].clamp(*T1_BOUNDS)).abs()[head]
         m0_error = (m0 - sample['m0']).abs().square()
         brain_loss = (weights * (t1_error + 0.3 * m0_error[head])).sum() / weights.sum().clamp_min(1)
-        background_loss = 0.1 * m0_error[~head].mean()
+        background_error = m0_error[~head]
+        background_loss = 0.1 * background_error.sum() / max(background_error.numel(), 1)
         return brain_loss + background_loss
+
+    @staticmethod
+    def ssim_loss(scores: torch.Tensor) -> torch.Tensor:
+        """Average SSIM loss over slices with valid windows."""
+        losses = 1 - scores[scores.isfinite()]
+        return losses.sum() / max(losses.numel(), 1)
 
     def loss(self, sample: Sample) -> torch.Tensor:
         """Image L1 + magnitude SSIM, or parameter L1 + SSIM + auxiliary image MSE."""
@@ -52,13 +59,12 @@ class Experiment(pl.LightningModule):
         error = images - sample['target_images']
         if self.method == 'modl':
             mask = sample['mask'].unsqueeze(0).expand(images.shape[0], *sample['mask'].shape).flatten(0, 1)
-            ssim = masked_ssim(images.abs().flatten(0, 1), sample['target_images'].abs().flatten(0, 1), mask).nanmean()
-            return error.abs().mean() + 0.1 * (1 - ssim)
+            scores = masked_ssim(images.abs().flatten(0, 1), sample['target_images'].abs().flatten(0, 1), mask)
+            return error.abs().mean() + 0.1 * self.ssim_loss(scores)
         losses = [self.parameter_loss(m0, t1, sample) for m0, t1 in estimates]
         parameter_loss = sum(0.05 * loss for loss in losses[:-1]) + losses[-1]
         scores = masked_ssim(estimates[-1][1], sample['t1'], sample['brain'])
-        ssim_loss = torch.nan_to_num(1 - scores, nan=0.0).sum() / scores.isfinite().sum().clamp_min(1)
-        return parameter_loss + 0.1 * error.abs().square().mean() + 0.1 * ssim_loss
+        return parameter_loss + 0.1 * error.abs().square().mean() + 0.1 * self.ssim_loss(scores)
 
     def training_step(self, batch: Sample, _batch_idx: int) -> torch.Tensor:
         """Train on a fresh simulated batch."""
@@ -77,7 +83,7 @@ class Experiment(pl.LightningModule):
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """AdamW with a 20% warmup and cosine decay over the complete training run."""
-        networks = [p for name, p in self.model.named_parameters() if name != 'raw_weights']
+        networks = [p for name, p in self.model.named_parameters() if p.requires_grad and name != 'raw_weights']
         optimizer = torch.optim.AdamW(
             [
                 {'params': networks, 'weight_decay': 0.01},
@@ -116,8 +122,16 @@ def main(argv: list[str] | None = None) -> None:
     data = BrainWebData(args.brainweb, args.batch_size, args.workers)
     model = Experiment(args.method, args.learning_rate)
     args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / 'config.json').write_text(json.dumps(vars(args), default=str, indent=2) + '\n')
-    loggers: list[Logger] = [CSVLogger(args.output, name='csv', version=0)]
+    csv_logger = CSVLogger(args.output, name='csv')
+    config = json.dumps(vars(args), default=str, indent=2) + '\n'
+    config_path = args.output / 'config.json'
+    if config_path.exists() and args.resume is None:
+        parser.error('--output already contains a run; use a new directory or pass --resume')
+    if not config_path.exists():
+        config_path.write_text(config)
+    else:
+        (args.output / f'config-{csv_logger.version}.json').write_text(config)
+    loggers: list[Logger] = [csv_logger]
     if args.wandb:
         loggers.append(WandbLogger(project='pinqi-mrf', name=args.output.name, save_dir=args.output))
     trainer = pl.Trainer(
@@ -137,6 +151,7 @@ def main(argv: list[str] | None = None) -> None:
                 monitor='val/t1_mae_s',
                 mode='min',
                 save_last=True,
+                enable_version_counter=False,
             ),
             LearningRateMonitor(logging_interval='step'),
         ],
