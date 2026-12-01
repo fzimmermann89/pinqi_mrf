@@ -1,7 +1,7 @@
 """Command-line entry point for PINQI-MRF experiments."""
 
 import os
-from datetime import datetime, timezone, UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4

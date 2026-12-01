@@ -58,7 +58,7 @@ def resize_coil_maps(csms: torch.Tensor, support: torch.Tensor, masks: torch.Ten
         candidates = (coverage >= 0.995).nonzero()
         index = int(candidates[0, 0]) if len(candidates) else len(zooms) - 1
         n_coils = len(csm)
-        channels = torch.view_as_real(csm[:, 0]).permute(0, 3, 1, 2).reshape(1, 2 * n_coils, height, width)
+        channels = torch.view_as_real(csm[:, 0]).permute(0, 3, 1, 2).reshape(1, 2 * n_coils, *csm.shape[-2:])
         channels = functional.grid_sample(channels, grid[index : index + 1], padding_mode='border', align_corners=False)
         result = torch.view_as_complex(channels.reshape(n_coils, 2, height, width).permute(0, 2, 3, 1).contiguous())[
             :, None
@@ -98,7 +98,7 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         reference
             Radial dataset supplying the training partition, valid slices and reference maps.
         folder
-            Directory of per-slice caches written by ``prepare_delics_frames``.
+            Directory of prepared subject HDF5 caches.
         n_timepoints
             Number of initial RF pulses retained in the simulated acquisition.
         n_coils
@@ -116,7 +116,12 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         self.noise = noise
         for file_index, (path, case) in enumerate(self.files):
             with h5py.File(path, 'r') as radial, h5py.File(self.cache_path(case), 'r') as cached:
+                if not all(handle.attrs.get('complete', True) for handle in (radial, cached)):
+                    raise ValueError(f'Incomplete radial or frame cache: {case}.')
+                if radial.attrs.get('reference_file') != cached.attrs.get('reference_file'):
+                    raise ValueError(f'Frame and radial caches use different references: {case}.')
                 provenance = (radial.attrs['kspace_scale'], radial.attrs['source_file'])
+                slab_scales = radial['slab_scale'][:] if 'slab_scale' in radial else None
                 for file, slice_index in self.samples:
                     if file != file_index:
                         continue
@@ -128,6 +133,13 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                         raise ValueError(
                             f'Frame cache provenance differs from the radial cache: {case}, slice {slice_index}.'
                         )
+                    if slab_scales is not None and not np.isclose(
+                        group.attrs.get('slab_scale', np.nan), slab_scales[slice_index], atol=0.0
+                    ):
+                        raise ValueError(f'Frame and radial slab scales differ: {case}, slice {slice_index}.')
+                    frames = group['frames']
+                    if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
+                        raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
 
     def cache_path(self, case: str) -> Path:
         """Return the existing 352-frame cache path for this coil count."""
