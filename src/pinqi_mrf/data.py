@@ -307,7 +307,7 @@ def prepare_brainweb_slice(
         angle=10 * draws[2] if random else 0,
         scale=scale,
         shear=[5 * draws[0], 5 * draws[1]] if random else [0, 0],
-        translate=draws[4:6],
+        translate=draws[4:6] if random else [0, 0],
         interpolation=torchvision.transforms.InterpolationMode.BILINEAR,
         fill=0.0,
     )
