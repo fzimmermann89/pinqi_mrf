@@ -1,0 +1,116 @@
+"""Prepare X3 inputs from the corrected references, without refitting any maps."""
+
+import argparse
+import logging
+from pathlib import Path
+
+import h5py
+import mr2
+import numpy as np
+import torch
+
+from pinqi_mrf.acquisition import create_radial_trajectory
+from pinqi_mrf.prepare_delics_frames import save_slice
+from pinqi_mrf.prepare_delics_kspace import compress_coils, create_output_file, write_trajectory_and_dcf
+
+
+def prepare(case: str, source_folder: Path, output: Path) -> None:
+    """Scale frames with their fitted M0 and keep one common eight-coil basis."""
+    device = torch.device('cuda')
+    source_path = source_folder / f'reconstructions_rovir_{case}.h5'
+    reference_path = source_folder / f'reference_maps_{case}.h5'
+    radial_path = output / 'radial' / f'delics_radial_{case}.h5'
+    frame_path = output / 'frames' / f'{case}-t352-c8.h5'
+    if radial_path.exists() and frame_path.exists():
+        with h5py.File(radial_path) as cached:
+            if not cached.attrs.get('complete', False) or cached.attrs['reference_file'] != str(reference_path):
+                raise ValueError(f'Incompatible existing output: {radial_path}')
+        logging.info('%s: already prepared', case)
+        return
+    if radial_path.exists() or frame_path.exists():
+        raise FileExistsError(f'Partial case outputs exist for {case}; preserve and inspect them.')
+    for path in (radial_path, frame_path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    acquisition = create_radial_trajectory(n_spokes=352, n_readout_samples=256)
+    matrix = mr2.data.SpatialDimension(1, 256, 256)
+    nufft = mr2.operators.NonUniformFastFourierOp(
+        direction=(-2, -1),
+        recon_matrix=matrix,
+        encoding_matrix=matrix,
+        traj=acquisition.trajectory.to(device),
+    )
+    radial_tmp = radial_path.with_suffix('.h5.tmp')
+    frame_tmp = frame_path.with_suffix('.h5.tmp')
+    with (
+        torch.inference_mode(),
+        h5py.File(source_path) as source,
+        h5py.File(reference_path) as reference,
+        h5py.File(radial_tmp, 'x') as target,
+        h5py.File(frame_tmp, 'x') as cached,
+    ):
+        if not source.attrs.get('complete', False) or not reference.attrs.get('complete', False):
+            raise ValueError(f'Incomplete source: {case}')
+        if source.attrs['dictionary_sha256'] != reference.attrs['dictionary_sha256']:
+            raise ValueError('Frame/reference dictionaries differ.')
+        np.testing.assert_array_equal(source['slab_indices'][:], reference['slab_indices'][:])
+        n_slabs = len(source['slices'])
+        create_output_file(
+            target,
+            case=case,
+            source_file=source_path,
+            source=source,
+            n_slices=n_slabs,
+            n_timepoints=352,
+            n_coils=8,
+            n_source_coils=12,
+            size_y=256,
+            size_x=256,
+            n_readout_samples=256,
+        )
+        target.attrs.update(
+            complete=False,
+            kspace_scale=1.0,
+            reference_file=str(reference_path),
+            dictionary_sha256=reference.attrs['dictionary_sha256'],
+            frame_scaling='per-slab source frames multiplied by reference slab_scale',
+        )
+        write_trajectory_and_dcf(target, traj=acquisition.trajectory, dcf=acquisition.dcf.data.numpy())
+        target.create_dataset('slab_scale', data=reference['slab_scale'][:])
+        target.create_dataset('slab_indices', data=reference['slab_indices'][:])
+        cached.attrs.update(reference_file=str(reference_path), n_timepoints=352, n_coils=8)
+        for z in range(n_slabs):
+            # Match the full-frame PCA convention used when fitting the new references.
+            frames = torch.as_tensor(source['slices'][z], device=device)
+            frames, compression = compress_coils(frames)
+            frames = frames[:352].squeeze(2).mul_(float(reference['slab_scale'][z]))
+            if not torch.isfinite(frames).all():
+                raise ValueError(f'Nonfinite scaled frames: {case}, slab {z}')
+            kspace = nufft(frames[:, :, None])[0]
+            target['kspace'][z] = kspace.cpu().numpy()
+            for name in ('reference_m0', 'reference_t1', 'reference_t2', 'mask'):
+                target[name][z] = reference[name][z]
+            target['csm_initial'][z] = reference['csm'][z]
+            target['valid'][z] = bool(reference['mask'][z].any())
+            target['csm_valid'][z] = True
+            if target['valid'][z]:
+                group = cached.create_group(f'z{z:03d}')
+                save_slice(group, frames, compression, target, z)
+                group.attrs['slab_scale'] = float(reference['slab_scale'][z])
+            logging.info('%s: slab %d/%d, scale=%.5g', case, z + 1, n_slabs, reference['slab_scale'][z])
+            del frames, kspace
+        target.attrs['complete'] = True
+        cached.attrs['complete'] = True
+    radial_tmp.rename(radial_path)
+    frame_tmp.rename(frame_path)
+    logging.info('%s: complete', case)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('case')
+    parser.add_argument('--source', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
+    torch.set_num_threads(4)
+    prepare(args.case, args.source, args.output)
