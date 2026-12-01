@@ -365,6 +365,18 @@ class SupervisedDataModule(DataModule):
         self.brainweb_train_dataset: BrainwebDataset | None = None
         self.brainweb_validation: BrainwebDataset | None = None
 
+    def state_dict(self) -> dict[str, tuple[str, ...]]:
+        """Record the training and validation subjects for checkpoint resume."""
+        return {
+            'train_case_ids': tuple(sorted(self.train_case_ids)),
+            'val_case_ids': tuple(sorted(self.delics_val_case_ids)),
+        }
+
+    def load_state_dict(self, state_dict: dict[str, tuple[str, ...]]) -> None:
+        """Reject a checkpoint from a different subject split."""
+        if state_dict != self.state_dict():
+            raise ValueError('The checkpoint uses a different DELICS subject split.')
+
     def prepare_data(self) -> None:
         """Use existing data; never download or generate validation subjects."""
 

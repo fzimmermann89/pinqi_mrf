@@ -1,7 +1,7 @@
 """Command-line entry point for PINQI-MRF experiments."""
 
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
@@ -99,6 +99,9 @@ class PinqiLightningCLI(LightningCLI):
         )
         parser.add_argument('--run_name', type=str, default=None, help='Optional W&B run name.')
         parser.add_argument(
+            '--save_best_checkpoint', type=bool, default=True, help='Rank supervised checkpoints on validation.'
+        )
+        parser.add_argument(
             '--checkpoint_name',
             type=str,
             default=None,
@@ -111,7 +114,7 @@ class PinqiLightningCLI(LightningCLI):
             return
 
         config = getattr(self.config, self.subcommand)
-        run_id = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+        run_id = datetime.now(UTC).strftime('%Y%m%d-%H%M%S')
         if self.subcommand == 'supervised':
             run_id = f'{run_id}-{uuid4().hex[:8]}'
         run_id = os.environ.get('WANDB_RUN_ID', run_id)
@@ -142,7 +145,7 @@ class PinqiLightningCLI(LightningCLI):
                 save_last=True,
                 save_on_train_epoch_end=False,
             )
-        elif self.subcommand == 'supervised':
+        elif self.subcommand == 'supervised' and config.save_best_checkpoint:
             checkpoint_callback = ModelCheckpoint(
                 monitor='val_0/rmse_t1',
                 mode='min',
