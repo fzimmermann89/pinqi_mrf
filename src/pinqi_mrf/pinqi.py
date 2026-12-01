@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import cast
+from typing import ClassVar, cast
 
 import einops
 import mr2
@@ -32,6 +32,8 @@ class PINQI(torch.nn.Module):
     """PINQI reconstruction model."""
 
     prior_weight_scale: torch.Tensor
+    parameter_input_channels: ClassVar[int | None] = None
+    uses_previous_parameters: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -81,7 +83,7 @@ class PINQI(torch.nn.Module):
         )
         self.parameter_net = mr2.nn.nets.UNet(
             n_dim=2,
-            n_channels_in=n_subspace_coefficients * 2,
+            n_channels_in=self.parameter_input_channels or n_subspace_coefficients * 2,
             n_channels_out=self.config.n_parameter_priors + 1,
             attention_depths=(-1, -2),
             n_features=n_features_parameter_net,
@@ -259,6 +261,12 @@ class PINQI(torch.nn.Module):
         phase = phase / phase.abs().clamp_min(1e-8)
         return phase.conj()[:, None]
 
+    def parameter_net_at(self, iteration: int) -> torch.nn.Module:
+        """Return the parameter network for this iteration."""
+        if iteration > 0 and self.extra_parameter_nets:
+            return self.extra_parameter_nets[iteration - 1]
+        return self.parameter_net
+
     def get_parameter_reg(self, image: torch.Tensor, iteration: int) -> ParameterTuple:
         """Predict parameter-space prior from the current image estimate."""
         image_real = einops.rearrange(
@@ -266,17 +274,22 @@ class PINQI(torch.nn.Module):
             'batch time 1 1 y x complex -> batch (time complex) y x',
         )
         cond = self.iteration_embedding(torch.tensor(iteration, device=image.device))[None]
-        net = (
-            self.extra_parameter_nets[iteration - 1]
-            if iteration > 0 and self.extra_parameter_nets
-            else self.parameter_net
-        )
         with torch.autocast(device_type=image.device.type, dtype=torch.bfloat16):
-            parameters = net(image_real.contiguous(), cond=cond)
+            parameters = self.parameter_net_at(iteration)(image_real.contiguous(), cond=cond)
         parameters = parameters.float()
         parameters = einops.rearrange(parameters, 'batch parameters y x -> parameters batch 1 1 y x')
         m0 = torch.complex(5.0 * torch.tanh(parameters[0]), 5.0 * torch.tanh(parameters[1]))
         return (m0, *(torch.tanh(parameter) for parameter in parameters[2:].unbind()))
+
+    def initial_parameters(self, image: torch.Tensor) -> ParameterTuple | None:
+        """Return no initial maps for the coefficient-image prior."""
+        _ = image
+        return None
+
+    def parameter_prior(self, image: torch.Tensor, previous: ParameterTuple | None, iteration: int) -> ParameterTuple:
+        """Predict the prior from the current coefficient images."""
+        _ = previous
+        return self.get_parameter_reg(image, iteration)
 
     def project_parameters(self, parameters: ParameterTuple) -> ParameterTuple:
         """Project reconstructed parameters into the configured model support."""
@@ -351,7 +364,7 @@ class PINQI(torch.nn.Module):
         )
         phase = None
         if self.phase_normalize_inputs:
-            phase = self.estimate_phase_correction(images[-1])[:, 0]
+            phase = self.estimate_phase_correction(images[-1].detach())[:, 0]
             csm_current = csm_initial * einops.rearrange(phase, 'batch z 1 y x -> batch 1 z y x').conj()
             rhs, normal_op = self.get_normal_equations(coil_rhs, csm_current, subspace_gram)
             rhs, normal_op = self.scale_linear_system(rhs, normal_op, weight_scale)
@@ -362,6 +375,7 @@ class PINQI(torch.nn.Module):
             rhs = rhs * mr2.utils.unsqueeze_at(input_scale, dim=1, n=rhs.ndim - 1)
             images = [image * mr2.utils.unsqueeze_at(input_scale, dim=1, n=image.ndim - 1) for image in images]
         signal = images[-1]
+        previous = self.initial_parameters(signal) if self.use_parameter_net else None
         parameters: list[ParameterTuple] = []
         csm_output = csm_current
         linear_solver = self.get_linear_solver(normal_op)
@@ -394,10 +408,17 @@ class PINQI(torch.nn.Module):
                     lambda_image, lambda_q, image_reg, signal_target, rhs, initial_value=(images[-1].detach(),)
                 )
             )
-            if self.use_signal_feedback or not final_parameters_only or iteration == len(self.lambdas_raw) - 1:
+            if (
+                self.use_signal_feedback
+                or (self.use_parameter_net and self.uses_previous_parameters)
+                or not final_parameters_only
+                or iteration == len(self.lambdas_raw) - 1
+            ):
                 if len(lambda_parameters) != self.config.n_parameter_priors:
                     raise RuntimeError('Number of parameter prior weights must match the parameter prior tuple.')
-                parameter_reg = self.get_parameter_reg(images[-1], iteration) if self.use_parameter_net else None
+                parameter_reg = (
+                    self.parameter_prior(images[-1], previous, iteration) if self.use_parameter_net else None
+                )
                 if self.weight_scaling:
                     lambda_parameters = tuple(
                         lambda_parameter * scale.to(lambda_parameter)
@@ -428,6 +449,7 @@ class PINQI(torch.nn.Module):
                     parameter = self.project_parameters(parameter_reg)
                     if self.use_signal_feedback and iteration + 1 < len(self.lambdas_raw):
                         signal = self._signal_from_parameters(parameter)
+                previous = parameter
                 if phase is not None:
                     parameter = (parameter[0] * phase.conj(), *parameter[1:])
                 parameters.append(parameter)

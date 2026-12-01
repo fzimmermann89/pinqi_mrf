@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import cmap
 import einops
@@ -94,6 +94,7 @@ class BaseModule(pl.LightningModule):
     """Shared reconstruction plumbing for PINQI-MRF training regimes."""
 
     hparams: Any
+    reconstruction_type: ClassVar[type[PINQI]] = PINQI
 
     def __init__(
         self,
@@ -183,7 +184,7 @@ class BaseModule(pl.LightningModule):
                 )
             case _:
                 raise ValueError(f'Unknown trajectory: {trajectory}')
-        self.pinqi = PINQI(
+        self.pinqi = self.reconstruction_type(
             signalmodel=self.signalmodel,
             n_subspace_coefficients=n_subspace_coefficients,
             n_iterations=n_iterations,
