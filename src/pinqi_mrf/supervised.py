@@ -47,7 +47,7 @@ class SupervisedModule(BaseModule):
         initial_checkpoint: Path | None = None,
         **kwargs: object,
     ) -> None:
-        """Initialize supervised training, optionally loading model and EMA weights.
+        """Initialize supervised training from random weights.
 
         Parameters
         ----------
@@ -56,26 +56,23 @@ class SupervisedModule(BaseModule):
         brainweb_delics_csms
             Generate BrainWeb coils from central training-DELICS calibration slices.
         initial_checkpoint
-            Checkpoint supplying weights without restoring optimizer or scheduler state.
+            Legacy checkpoint field. Must be None; resume with the trainer checkpoint instead.
         **kwargs
             Arguments forwarded to the shared reconstruction module.
         """
         if brainweb_loss_weight < 0:
             raise ValueError('brainweb_loss_weight must be non-negative.')
+        if initial_checkpoint is not None:
+            raise ValueError('Use ckpt_path to resume DELICS training with the same subject split.')
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self.save_hyperparameters(
             {
                 'brainweb_loss_weight': brainweb_loss_weight,
                 'brainweb_delics_csms': brainweb_delics_csms,
-                'initial_checkpoint': initial_checkpoint,
             }
         )
         self._frame_preparation: DelicsFramePreparation | None = None
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
-        if initial_checkpoint is not None:
-            checkpoint = torch.load(initial_checkpoint, map_location='cpu', weights_only=False)
-            self.on_load_checkpoint(checkpoint)
-            self.load_state_dict(checkpoint['state_dict'])
 
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""
