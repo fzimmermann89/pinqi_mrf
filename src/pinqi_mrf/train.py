@@ -49,6 +49,8 @@ class RelaxationTimeValidationResult:
     baseline_nrmse: torch.Tensor
     hfen: torch.Tensor
     baseline_hfen: torch.Tensor
+    hfen_count: int
+    baseline_hfen_count: int
     rmse: torch.Tensor
     baseline_rmse: torch.Tensor
     ssim: torch.Tensor
@@ -443,6 +445,7 @@ class BaseModule(pl.LightningModule):
         target_t1 = batch['t1']
         target_t2 = batch['t2']
         parameter_mask = self._parameter_mask(mask, target_t1, target_t2, batch['m0'])
+        has_parameters = bool(parameter_mask.any())
         # Keep M0 supervision independent of each augmented slice's signal amplitude.
         spatial_dims = tuple(range(1, parameter_mask.ndim))
         target_m0 = target_parameters[0].abs()
@@ -451,7 +454,7 @@ class BaseModule(pl.LightningModule):
             torch.stack(
                 [
                     torch.quantile(values[valid], 0.9) if valid.any() else values.new_tensor(1.0)
-                    for values, valid in zip(target_m0, mask, strict=True)
+                    for values, valid in zip(target_m0, target_m0 > 0, strict=True)
                 ]
             )
             .clamp_min(1e-8)
@@ -465,7 +468,9 @@ class BaseModule(pl.LightningModule):
             m0_difference = (prediction_parameters[0].abs() - target_m0) / m0_scale
             inside_error = torch.where(parameter_mask, m0_difference.square(), 0.0)
             m0_loss = (inside_error.flatten(1).sum(1) / count).mean()
-            if self.hparams.relaxation_loss == 'log_l1':
+            if not has_parameters:
+                relaxation_losses = [m0_loss.new_zeros(())] * 2
+            elif self.hparams.relaxation_loss == 'log_l1':
                 relaxation_losses = [
                     torch.nn.functional.l1_loss(prediction[parameter_mask], target[parameter_mask])
                     for prediction, target in zip(prediction_parameters[1:], target_parameters[1:], strict=True)
@@ -505,7 +510,7 @@ class BaseModule(pl.LightningModule):
                 for name, parameter_loss in zip(component_names, component_losses, strict=True):
                     components[name] = parameter_loss
                 components['outside'] = loss_outside
-        if self.hparams.loss_l1 or self.hparams.loss_ssim:
+        if has_parameters and (self.hparams.loss_l1 or self.hparams.loss_ssim):
             target_quantitative_parameters = tuple(target[:, None, None] for target in target_parameters[1:])
             prediction_quantitative_parameters = predictions[-1][1:]
             if self.hparams.loss_l1:
@@ -758,15 +763,20 @@ class BaseModule(pl.LightningModule):
         )(baseline_target_range)
         difference = torch.where(metric_mask, metric_prediction_map - target_map, 0.0).flatten(1)
         baseline_difference = torch.where(metric_mask, metric_baseline_map - target_map, 0.0).flatten(1)
-        counts = metric_mask.flatten(1).sum(1).clamp_min(1)
+        counts = metric_mask.flatten(1).sum(1)
+        scored = counts > 0
         reference_norm = torch.where(metric_mask, target_map, 0.0).flatten(1).norm(dim=1).clamp_min(1e-8)
+        hfen, hfen_count = self._hfen(metric_prediction_map, target_map, metric_mask)
+        baseline_hfen, baseline_hfen_count = self._hfen(metric_baseline_map, target_map, metric_mask)
         return RelaxationTimeValidationResult(
-            mae=(difference.abs().sum(1) / counts).mean(),
-            baseline_mae=(baseline_difference.abs().sum(1) / counts).mean(),
-            nrmse=(difference.norm(dim=1) / reference_norm).mean(),
-            baseline_nrmse=(baseline_difference.norm(dim=1) / reference_norm).mean(),
-            hfen=self._hfen(metric_prediction_map, target_map, metric_mask),
-            baseline_hfen=self._hfen(metric_baseline_map, target_map, metric_mask),
+            mae=(difference.abs().sum(1)[scored] / counts[scored]).mean(),
+            baseline_mae=(baseline_difference.abs().sum(1)[scored] / counts[scored]).mean(),
+            nrmse=(difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
+            baseline_nrmse=(baseline_difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
+            hfen=hfen,
+            baseline_hfen=baseline_hfen,
+            hfen_count=hfen_count,
+            baseline_hfen_count=baseline_hfen_count,
             target=target,
             baseline=baseline,
             prediction=prediction,
@@ -833,13 +843,11 @@ class BaseModule(pl.LightningModule):
         result: ParameterValidationResult,
     ) -> dict[str, torch.Tensor]:
         """Return common parameter-validation metrics for one validation loader."""
-        metrics = {
+        return {
             f'{prefix}/mae_t1': result.t1.mae,
             f'{prefix}/mae_t1_baseline': result.t1.baseline_mae,
             f'{prefix}/nrmse_t1': result.t1.nrmse,
             f'{prefix}/nrmse_t1_baseline': result.t1.baseline_nrmse,
-            f'{prefix}/hfen_t1': result.t1.hfen,
-            f'{prefix}/hfen_t1_baseline': result.t1.baseline_hfen,
             f'{prefix}/rmse_t1': result.t1.rmse,
             f'{prefix}/rmse_t1_baseline': result.t1.baseline_rmse,
             f'{prefix}/ssim_t1': result.t1.ssim,
@@ -850,8 +858,6 @@ class BaseModule(pl.LightningModule):
             f'{prefix}/mae_t2_baseline': result.t2.baseline_mae,
             f'{prefix}/nrmse_t2': result.t2.nrmse,
             f'{prefix}/nrmse_t2_baseline': result.t2.baseline_nrmse,
-            f'{prefix}/hfen_t2': result.t2.hfen,
-            f'{prefix}/hfen_t2_baseline': result.t2.baseline_hfen,
             f'{prefix}/rmse_t2': result.t2.rmse,
             f'{prefix}/rmse_t2_baseline': result.t2.baseline_rmse,
             f'{prefix}/ssim_t2': result.t2.ssim,
@@ -859,18 +865,33 @@ class BaseModule(pl.LightningModule):
             f'{prefix}/ssim_t2_plotrange': result.t2.ssim_plotrange,
             f'{prefix}/ssim_t2_baseline_plotrange': result.t2.baseline_ssim_plotrange,
         }
-        # HFEN is undefined when no complete 15x15 foreground footprint exists.
-        return {key: value for key, value in metrics.items() if 'hfen' not in key or torch.isfinite(value)}
+
+    def log_hfen(self, prefix: str, result: ParameterValidationResult) -> None:
+        """Average HFEN over scored slices across all validation ranks."""
+        for name, scores in (('t1', result.t1), ('t2', result.t2)):
+            for suffix, score, count in (
+                ('', scores.hfen, scores.hfen_count),
+                ('_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
+            ):
+                # Lightning reduces the weighted sum and count across ranks.
+                self.log(
+                    f'{prefix}/hfen_{name}{suffix}',
+                    score if count else score.new_zeros(()),
+                    batch_size=count,
+                    on_epoch=True,
+                    sync_dist=True,
+                    add_dataloader_idx=False,
+                )
 
     @staticmethod
-    def _hfen(prediction: torch.Tensor, reference: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        """Return mean per-slice HFEN with the MRpro 15x15, sigma-1.5 LoG definition.
+    def _hfen(prediction: torch.Tensor, reference: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """Return mean HFEN and its slice count with the MRpro 15x15, sigma-1.5 LoG definition.
 
         Filter full maps before retaining windows wholly inside the supplied mask.
         Slices without valid windows or reference high-frequency energy are omitted.
         """
         if min(reference.shape[-2:]) < 15:
-            return reference.new_full((), float('nan'))
+            return reference.new_full((), float('nan')), 0
         axis = torch.arange(-7, 8, dtype=torch.float64, device=reference.device)
         y, x = torch.meshgrid(axis, axis, indexing='ij')
         radius_squared = x.square() + y.square()
@@ -886,7 +907,9 @@ class BaseModule(pl.LightningModule):
         reference_edges = torch.nn.functional.conv2d(reference[:, None].double(), kernel)
         error = torch.where(valid, predicted_edges - reference_edges, 0.0).flatten(1).norm(dim=1)
         norm = torch.where(valid, reference_edges, 0.0).flatten(1).norm(dim=1)
-        return (error / norm)[norm > 0].mean().to(reference.dtype)
+        scores = error[norm > 0] / norm[norm > 0]
+        scores = scores[torch.isfinite(scores)]
+        return scores.mean().to(reference.dtype), scores.numel()
 
     @staticmethod
     def _head_mask(m0: torch.Tensor) -> torch.Tensor:
@@ -977,10 +1000,7 @@ class BaseModule(pl.LightningModule):
             batch['m0'][:, None, None],
         )
         metric_mask = result.metric_mask
-        pred_t2_masked = result.t2.prediction.squeeze(1, 2)[metric_mask]
-        baseline_t2_masked = result.t2.baseline.squeeze(1, 2)[metric_mask]
-        target_t2_masked = result.t2.target.squeeze(1, 2)[metric_mask]
-        pred_q_t2_masked = prediction_parameters[2].squeeze(1, 2)[metric_mask]
+        self.log_hfen(prefix, result)
         metrics = self.parameter_validation_metrics(prefix, result)
         self.log(
             f'{prefix}/ssim_t1',
@@ -1006,17 +1026,6 @@ class BaseModule(pl.LightningModule):
                 f'{prefix}/loss': loss,
                 **{f'{prefix}/loss_{key}': value.detach() for key, value in components.items()},
                 **self.mask_debug_metrics(prefix, mask, metric_mask),
-                f'debug/{prefix}/pred_t2_abs_max': pred_t2_masked.abs().amax(),
-                f'debug/{prefix}/pred_t2_min': pred_t2_masked.amin(),
-                f'debug/{prefix}/pred_t2_p99': torch.quantile(pred_t2_masked, 0.99),
-                f'debug/{prefix}/baseline_t2_abs_max': baseline_t2_masked.abs().amax(),
-                f'debug/{prefix}/target_t2_abs_max': target_t2_masked.abs().amax(),
-                f'debug/{prefix}/pred_q_t2_min': pred_q_t2_masked.amin(),
-                f'debug/{prefix}/pred_q_t2_max': pred_q_t2_masked.amax(),
-                f'debug/{prefix}/pred_t2_invalid_fraction': (~torch.isfinite(pred_t2_masked)).float().mean(),
-                f'debug/{prefix}/pred_t2_gt_display_max_fraction': (pred_t2_masked > T2_DISPLAY_RANGE[1])
-                .float()
-                .mean(),
             },
             on_epoch=True,
             sync_dist=True,
@@ -1024,6 +1033,30 @@ class BaseModule(pl.LightningModule):
             add_dataloader_idx=False,
         )
 
+        if self.trainer.is_global_zero and metric_mask.any():
+            pred_t2_masked = result.t2.prediction.squeeze(1, 2)[metric_mask]
+            baseline_t2_masked = result.t2.baseline.squeeze(1, 2)[metric_mask]
+            target_t2_masked = result.t2.target.squeeze(1, 2)[metric_mask]
+            pred_q_t2_masked = prediction_parameters[2].squeeze(1, 2)[metric_mask]
+            self.log_dict(
+                {
+                    f'debug/{prefix}/pred_t2_abs_max': pred_t2_masked.abs().amax(),
+                    f'debug/{prefix}/pred_t2_min': pred_t2_masked.amin(),
+                    f'debug/{prefix}/pred_t2_p99': torch.quantile(pred_t2_masked, 0.99),
+                    f'debug/{prefix}/baseline_t2_abs_max': baseline_t2_masked.abs().amax(),
+                    f'debug/{prefix}/target_t2_abs_max': target_t2_masked.abs().amax(),
+                    f'debug/{prefix}/pred_q_t2_min': pred_q_t2_masked.amin(),
+                    f'debug/{prefix}/pred_q_t2_max': pred_q_t2_masked.amax(),
+                    f'debug/{prefix}/pred_t2_invalid_fraction': (~torch.isfinite(pred_t2_masked)).float().mean(),
+                    f'debug/{prefix}/pred_t2_gt_display_max_fraction': (pred_t2_masked > T2_DISPLAY_RANGE[1])
+                    .float()
+                    .mean(),
+                },
+                on_epoch=True,
+                rank_zero_only=True,
+                batch_size=batch_size,
+                add_dataloader_idx=False,
+            )
         if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
             self._store_validation_images(
                 prefix, result, mask, batch['m0'][:, None, None], baseline_parameters[0], prediction_parameters[0]
@@ -1048,6 +1081,7 @@ class BaseModule(pl.LightningModule):
             batch['reference_m0'].to(self.device)[:, None, None],
             clip_to_target_range=True,
         )
+        self.log_hfen(prefix, result)
         self.log_dict(
             {
                 **self.parameter_validation_metrics(prefix, result),

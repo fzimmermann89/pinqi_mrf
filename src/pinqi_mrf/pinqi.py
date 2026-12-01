@@ -11,7 +11,8 @@ import torch
 import torch._functorch.config
 
 # Recompute activations within compiled U-Nets to reduce saved-tensor memory.
-torch._functorch.config.activation_memory_budget = 0.7
+if hasattr(torch._functorch.config, 'activation_memory_budget'):
+    torch._functorch.config.activation_memory_budget = 0.7
 
 ParameterTuple = tuple[torch.Tensor, ...]
 
