@@ -99,9 +99,6 @@ class PinqiLightningCLI(LightningCLI):
         )
         parser.add_argument('--run_name', type=str, default=None, help='Optional W&B run name.')
         parser.add_argument(
-            '--save_best_checkpoint', type=bool, default=True, help='Rank supervised checkpoints on validation.'
-        )
-        parser.add_argument(
             '--checkpoint_name',
             type=str,
             default=None,
@@ -137,17 +134,6 @@ class PinqiLightningCLI(LightningCLI):
         if self.subcommand == 'pretrain':
             checkpoint_callback = ModelCheckpoint(
                 monitor='val_0/loss',
-                mode='min',
-                save_top_k=2,
-                dirpath=str(run_dir),
-                filename='{epoch:02d}-{step:06d}',
-                auto_insert_metric_name=False,
-                save_last=True,
-                save_on_train_epoch_end=False,
-            )
-        elif self.subcommand == 'supervised' and config.save_best_checkpoint:
-            checkpoint_callback = ModelCheckpoint(
-                monitor='val_0/rmse_t1',
                 mode='min',
                 save_top_k=2,
                 dirpath=str(run_dir),
