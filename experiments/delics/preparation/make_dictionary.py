@@ -2,7 +2,9 @@
 
 import argparse
 import hashlib
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -17,10 +19,10 @@ def main() -> None:
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    partial = args.output.with_suffix('.mat.partial')
-    if args.output.exists() or partial.exists():
+    if args.output.exists():
         raise FileExistsError(args.output)
-    source = loadmat(args.source)
+    source_bytes = args.source.read_bytes()
+    source = loadmat(BytesIO(source_bytes))
     device = torch.device('cuda')
     fa = torch.as_tensor(np.deg2rad(source['FA'].ravel()), device=device)
     phase = torch.as_tensor(np.deg2rad(source['FA_i'].ravel().astype(np.float64)), device=device)
@@ -54,25 +56,24 @@ def main() -> None:
     metrics = np.stack([np.quantile(np.concatenate(values), [0.5, 0.95, 1.0]) for values in errors])
     if not np.isfinite(fingerprints).all() or np.any(fingerprints.real):
         raise ValueError('Expected finite purely imaginary fingerprints')
-    if np.max(metrics[:2]) > 1e-5:
+    if not np.isfinite(metrics[:2]).all() or np.max(metrics[:2]) > 1e-5:
         raise ValueError(f'Equilibrium and one-train control failed: {metrics[:2]}')
     print(f'Relative errors median/p95/max for 0 vs I_a, 1 vs I_b, 2 vs I_b:\n{metrics}', flush=True)
-    with args.source.open('rb') as stream:
-        source_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
     output = {key: source[key] for key in ('T1', 'T2', 'FA', 'FA_i', 'TR', 'TE', 'OR')}
     output.update(
         I_two=fingerprints,
         TI_ms=15.0,
         preceding_trains=2,
         boundary_state='longitudinal Z0 only',
-        release_sha256=source_hash,
+        release_sha256=hashlib.sha256(source_bytes).hexdigest(),
         generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         control_relative_errors=metrics,
     )
-    with partial.open('xb') as stream:
-        savemat(stream, output, appendmat=False)
-    args.output.hardlink_to(partial)
-    partial.unlink()
+    with TemporaryDirectory(dir=args.output.parent) as temp:
+        partial = Path(temp) / args.output.name
+        with partial.open('xb') as stream:
+            savemat(stream, output, appendmat=False)
+        args.output.hardlink_to(partial)
 
 
 if __name__ == '__main__':

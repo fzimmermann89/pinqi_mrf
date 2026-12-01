@@ -13,6 +13,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,6 +50,10 @@ parser.add_argument('--n_iterations', type=int, default=15)
 
 
 args = parser.parse_args()
+if args.n_iterations < 1:
+    parser.error('--n_iterations must be positive')
+if args.n_compressed_coils < 8:
+    parser.error('--n_compressed_coils must retain at least eight coils for reference fitting')
 
 # Check provenance before starting the expensive reconstruction.
 mrpro_source = Path(mrpro.__file__).resolve().parent
@@ -106,7 +111,8 @@ def load(
     noise = rearrange(noise, 'coil k0 -> 1 coil 1 1 k0')
     knoise = mrpro.data.KNoise(noise)
 
-    f = loadmat(path / 'shared/traj_grp48_inacc1.mat')
+    trajectory_bytes = (path / 'shared/traj_grp48_inacc1.mat').read_bytes()
+    f = loadmat(BytesIO(trajectory_bytes))
     dcf = torch.as_tensor(rearrange(f['DCF'], 'k0 repeat tr ->  1 1  repeat tr k0'))
     dcf_data = mrpro.data.DcfData(dcf).rearrange('... coil k2 k1 k0-> (k1 ...) coil 1 k2 k0 ')
 
@@ -130,11 +136,11 @@ def load(
     )
     kdata = kdata.rearrange('... coil k2 k1 k0-> (k1 ...) coil 1 k2 k0 ')
 
-    return kdata, dcf_data, knoise
+    return kdata, dcf_data, knoise, hashlib.sha256(trajectory_bytes).hexdigest()
 
 
 print(f'Loading data ({str(input_path)}, {case}) ...')
-kdata, dcf_data, knoise = load(input_path, case)
+kdata, dcf_data, knoise, trajectory_sha256 = load(input_path, case)
 print('Whitening & Compressing coils...')
 kdata = kdata.prewhiten(knoise)
 
@@ -174,7 +180,10 @@ def get_rovir(
         # GRE axis 0 runs from the neck (index 0) to the vertex. Anchor the box at the
         # vertex so the neck falls outside the ROI and is suppressed.
         depth = min(nz, 30)
-        z_end = int(np.nonzero(mask.any(axis=(1, 2)))[0][-1]) + 1
+        occupied_planes = np.flatnonzero(mask.any(axis=(1, 2)))
+        if not len(occupied_planes):
+            raise ValueError('GRE calibration has no foreground after smoothing and thresholding')
+        z_end = int(occupied_planes[-1]) + 1
         z_start = max(z_end - depth, 0)
         head_part = vol[z_start:z_end]
         axial_proj = head_part.max(axis=0)
@@ -194,7 +203,7 @@ def get_rovir(
         cy = min(max(cy, half), ny - half)
         cx = min(max(cx, half), nx - half)
         roi = torch.zeros((nz, ny, nx), dtype=torch.bool, device=img.device)
-        roi[z_start : z_start + depth, cy - half : cy + half, cx - half : cx + half] = True
+        roi[z_start:z_end, cy - half : cy + half, cx - half : cx + half] = True
         return roi
 
     def rovir(
@@ -320,14 +329,17 @@ print('Creating dictionary...')
 
 
 def create_subspace(n_components: int):
-    signals = loadmat(dictionary_path, variable_names=['I_two'])['I_two']
+    dictionary_bytes = dictionary_path.read_bytes()
+    signals = loadmat(BytesIO(dictionary_bytes), variable_names=['I_two'])['I_two']
     if signals.shape[-1] != 500 or not np.isfinite(signals).all() or signals.real.any():
         raise ValueError('Expected a 500-frame, purely imaginary two-train dictionary')
     d = torch.from_numpy(np.ascontiguousarray(signals.reshape(-1, 500))).to(device='cuda', dtype=torch.complex64)
-    return mrpro.operators.PCACompressionOp(d, n_components, centering=False).cpu()
+    return mrpro.operators.PCACompressionOp(d, n_components, centering=False).cpu(), hashlib.sha256(
+        dictionary_bytes
+    ).hexdigest()
 
 
-pca = create_subspace(n_components)
+pca, dictionary_sha256 = create_subspace(n_components)
 
 
 print('Prepare batching...')
@@ -554,7 +566,11 @@ op = NormalOp(rhs, csm, lambda_csm * sigma_max, lambda_perp * sigma_max, tikonov
 def write_slices(f: h5py.File, solution: torch.Tensor) -> None:
     res_slices = rearrange(solution, 'n batch coil z y x -> z (n batch) coil 1 y x')[save_slabs]
     dset = f.create_dataset(
-        'slices', shape=res_slices.shape, dtype=np.complex64, chunks=(1, *res_slices.shape[1:]), compression='lzf'
+        'slices',
+        shape=res_slices.shape,
+        dtype=np.complex64,
+        chunks=(1, min(32, res_slices.shape[1]), *res_slices.shape[2:]),
+        compression='lzf',
     )
     for z, slicedata in enumerate(tqdm(res_slices, leave=True)):
         dset[z] = slicedata.numpy()
@@ -622,10 +638,8 @@ with h5py.File(partial_file, 'x') as f:
     f.attrs['mrpro_commit'] = mrpro_commit
     f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
     f.attrs['preceding_trains_in_dictionary'] = 2
-    with dictionary_path.open('rb') as stream:
-        f.attrs['dictionary_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-    with (input_path / 'shared/traj_grp48_inacc1.mat').open('rb') as stream:
-        f.attrs['trajectory_sha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    f.attrs['dictionary_sha256'] = dictionary_sha256
+    f.attrs['trajectory_sha256'] = trajectory_sha256
     f.attrs['acquired_frames'] = '0:500; no stored frames discarded'
     f.attrs['acquired_groups'] = '0:48; shared temporal signal across groups'
 out_file.hardlink_to(partial_file)

@@ -35,3 +35,7 @@ The training configuration reads 320 of those frames. Training frames are stored
 as complex half precision with LZF compression; the reference maps are copied
 without refitting. Each subject has both a radial and a frame file so that it can
 be held out in any fold.
+
+New cache pairs record the fitted reference file's SHA-256 digest. If you refit
+the maps or need to regenerate caches made before this digest was recorded, use a
+fresh cache directory.
