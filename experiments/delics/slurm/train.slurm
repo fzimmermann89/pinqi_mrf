@@ -21,6 +21,12 @@ test -r "$experiment/folds/$fold.yaml"
 test -r "$DELICS_DICTIONARY"
 python=${PINQI_PYTHON:-"$root/.venv/bin/python"}
 run_name="delics-$fold-$SLURM_JOB_ID"
+revision=$(git rev-parse HEAD)
+if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] || ! git diff --quiet "$revision" -- src experiments configs; then
+    echo 'PINQI sources or configs changed. Submit from a clean checkout pinned to the intended revision.' >&2
+    exit 1
+fi
+printf 'PINQI source revision: %s\n' "$revision"
 
 # Cache only the required files. The lock prevents concurrent copies on the same node.
 data="$DELICS_CACHE"

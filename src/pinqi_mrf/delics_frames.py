@@ -102,7 +102,7 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         n_timepoints
             Number of initial RF pulses retained in the simulated acquisition.
         n_coils
-            Number of compressed coils. Compression is estimated from the retained prefix.
+            Number of virtual coils stored in the prepared cache.
         noise
             Uniform range for complex k-space noise RMS, after the cached signal scaling.
         """

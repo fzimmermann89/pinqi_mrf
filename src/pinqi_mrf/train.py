@@ -876,9 +876,9 @@ class BaseModule(pl.LightningModule):
             / (2 * torch.pi * sigma**2)
         )
         kernel = (kernel - kernel.mean())[None, None]
-        valid = torch.nn.functional.conv2d(mask.double(), torch.ones_like(kernel)) == 225
-        predicted_edges = torch.nn.functional.conv2d(prediction.double(), kernel)
-        reference_edges = torch.nn.functional.conv2d(reference.double(), kernel)
+        valid = torch.nn.functional.conv2d(mask[:, None].double(), torch.ones_like(kernel)) == 225
+        predicted_edges = torch.nn.functional.conv2d(prediction[:, None].double(), kernel)
+        reference_edges = torch.nn.functional.conv2d(reference[:, None].double(), kernel)
         error = torch.where(valid, predicted_edges - reference_edges, 0.0).flatten(1).norm(dim=1)
         norm = torch.where(valid, reference_edges, 0.0).flatten(1).norm(dim=1)
         return (error / norm)[norm > 0].mean().to(reference.dtype)
