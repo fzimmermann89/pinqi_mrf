@@ -411,7 +411,8 @@ class BrainwebDataset(torch.utils.data.Dataset):
         T1 and T2 strengths are drawn from zero to the relaxation-map maximum.
         M0 degree-two coefficients have twice the default spread; a separate quadratic
         centre-to-edge multiplier adds 20 to 80% peripheral brightening by default.
-        Spatial phase uses degree two with the specified maximum strength in radians.
+        Spatial phase uses degree two. The strength in radians scales the in-mask
+        90th percentile of the absolute centered phase, rather than its maximum.
         Validation uses the same map augmentation with fixed slice seeds.
         """
         if (

@@ -27,6 +27,8 @@ bash experiments/delics/slurm/submit-loo.sh -c experiments/delics/warmup-constan
 ```
 
 The cache holds `frames/caseNNN-t352-c8.h5` and `radial/delics_radial_caseNNN.h5`.
+Use the DELICS paired cache preparation recipe for these files. The standalone
+`prepare_delics_kspace` command does not produce a matching training frame cache.
 The original cache retains 352 frames; the 320-spoke recipe reads only the prefix.
 The launcher stages the fold on node-local storage when it is available. Set
 `PINQI_PYTHON` if the training environment is not `.venv`. W&B defaults to offline;
