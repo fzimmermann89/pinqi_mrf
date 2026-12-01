@@ -17,12 +17,12 @@ from pinqi_mrf.prepare_delics_kspace import create_output_file, write_trajectory
 def prepare(case: str, source_folder: Path, output: Path) -> None:
     """Scale frames with their fitted M0 and keep one common eight-coil basis."""
     device = torch.device('cuda')
-    source_path = source_folder / f'reconstructions_rovir_{case}.h5'
-    reference_path = source_folder / f'reference_maps_{case}.h5'
+    source_path = (source_folder / f'reconstructions_rovir_{case}.h5').resolve()
+    reference_path = (source_folder / f'reference_maps_{case}.h5').resolve()
     with h5py.File(source_path) as source, h5py.File(reference_path) as reference:
         if not source.attrs.get('complete', False) or not reference.attrs.get('complete', False):
             raise ValueError(f'Incomplete source: {case}')
-        if source.attrs['case'] != case or reference.attrs.get('case', case) != case:
+        if source.attrs['case'] != case or reference.attrs['case'] != case:
             raise ValueError(f'Subject does not match the source or reference: {case}.')
         if 'reconstruction_id' in source.attrs:
             same_reconstruction = source.attrs['reconstruction_id'] == reference.attrs.get('reconstruction_id')
@@ -90,7 +90,7 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
         write_trajectory_and_dcf(target, traj=acquisition.trajectory, dcf=acquisition.dcf.data.numpy())
         target.create_dataset('slab_scale', data=reference['slab_scale'][:])
         target.create_dataset('slab_indices', data=reference['slab_indices'][:])
-        cached.attrs.update(reference_file=str(reference_path), n_timepoints=352, n_coils=8)
+        cached.attrs.update(complete=False, reference_file=str(reference_path), n_timepoints=352, n_coils=8)
         for z in range(n_slabs):
             # Reuse the fitted reference's coil basis, including its complex phase.
             frames = torch.as_tensor(source['slices'][z, :352], device=device)

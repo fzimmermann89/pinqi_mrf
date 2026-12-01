@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import gc
 import hashlib
 import importlib
 import json
@@ -41,10 +42,10 @@ parser.add_argument('--lambda_perp', type=float, default=0.15)
 parser.add_argument('--lambda_mask', type=float, default=0.03)
 parser.add_argument('--lambda_global', type=float, default=1e-6)
 parser.add_argument('--lambda_csm', type=float, default=0.005)
-parser.add_argument('--batchsize', type=int, default=10)
+parser.add_argument('--batchsize', type=int, default=5)
 parser.add_argument('--n_compressed_coils', type=int, default=12)
 parser.add_argument('--n_components', type=int, default=10)
-parser.add_argument('--n_iterations', type=int, default=40)
+parser.add_argument('--n_iterations', type=int, default=15)
 
 
 args = parser.parse_args()
@@ -52,11 +53,21 @@ args = parser.parse_args()
 # Check provenance before starting the expensive reconstruction.
 mrpro_source = Path(mrpro.__file__).resolve().parent
 try:
+    mrpro_git = ['git', '-C', str(mrpro_source)]
+    subprocess.run(
+        [*mrpro_git, 'ls-files', '--error-unmatch', '__init__.py'],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run([*mrpro_git, 'diff', '--quiet', 'HEAD', '--', '.'], check=True)
     mrpro_commit = subprocess.check_output(
-        ['git', '-C', str(mrpro_source), 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL
+        [*mrpro_git, 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL
     ).strip()
 except subprocess.CalledProcessError:
-    raise SystemExit('Install MRpro from the pinned source checkout before reconstructing.') from None
+    raise SystemExit('Install MRpro from a clean source checkout before reconstructing.') from None
+if mrpro_commit != '4d201903d841de70dddc9d55595c9f4c0cf5ddff':
+    raise SystemExit('Check out the MRpro revision specified in the preparation README.')
 
 input_path = args.input_path
 output_path = args.output_path
@@ -415,25 +426,10 @@ def create_mask(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> tor
 
 mask = create_mask(rhs, pca)
 print('mask ratio:', mask.mean())
-import gc
-
-gc.collect()
-torch.cuda.empty_cache()
 gc.collect()
 torch.cuda.empty_cache()
 
-
-def power_iteration(operator: mrpro.operators.LinearOperator, x: torch.Tensor, steps: int = 5) -> float:
-    """Estimate the spectral radius of a linear operator."""
-    for _ in (pbar := tqdm(range(steps), leave=False)):
-        (x,) = operator(x)
-        radius = torch.linalg.norm(x)
-        x /= radius
-        pbar.set_postfix({'radius': radius.item()})
-    return radius.item()
-
-
-sigma_max = 0.05  # power_iteration(gram, rhs.clone())
+sigma_max = 0.05
 print(f'sigma_max: {sigma_max}')
 
 
@@ -583,7 +579,7 @@ print(f'Saving to {out_file}')
 with h5py.File(partial_file, 'x') as f:
     write_slices(f, res)
 
-    dset_coil_compression = f.create_dataset(
+    f.create_dataset(
         'coil_compression',
         data=rovir.matrix.cpu().resolve_conj().numpy(),
         dtype=np.complex64,

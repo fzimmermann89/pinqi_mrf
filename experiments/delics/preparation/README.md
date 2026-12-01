@@ -21,8 +21,7 @@ prep=experiments/delics/preparation
 mkdir -p "$DELICS_REFERENCES"
 "$MRPRO_PYTHON" "$prep/make_dictionary.py" "$RELEASED_DICTIONARY" "$DELICS_DICTIONARY"
 "$MRPRO_PYTHON" "$prep/reconstruct_slab3.py" case000 --input_path "$DELICS_RAW" \
-    --output_path "$DELICS_REFERENCES" --dictionary "$DELICS_DICTIONARY" \
-    --n_iterations 15 --batchsize 5
+    --output_path "$DELICS_REFERENCES" --dictionary "$DELICS_DICTIONARY"
 python "$prep/fit_maps.py" "$DELICS_REFERENCES/reconstructions_rovir_case000.h5" \
     "$DELICS_DICTIONARY" "$DELICS_REFERENCES/reference_maps_case000.h5"
 python "$prep/prepare_cache.py" case000 --source "$DELICS_REFERENCES" --output "$DELICS_CACHE"
