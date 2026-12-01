@@ -4,6 +4,8 @@ set -euo pipefail
 : "${DELICS_CACHE:?Set DELICS_CACHE}"
 : "${DELICS_DICTIONARY:?Set DELICS_DICTIONARY}"
 experiment=experiments/delics
+PINQI_REVISION=$(git rev-parse HEAD)
+export PINQI_REVISION
 test -r "$DELICS_DICTIONARY"
 for config in "$experiment"/folds/case*.yaml; do
     case_id=$(basename "$config" .yaml)
