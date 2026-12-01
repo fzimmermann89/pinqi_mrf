@@ -7,14 +7,25 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import yaml
 
 from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.supervised import SupervisedModule
 
 
-def evaluate(index: int, root: Path, checkpoint: Path, radial: Path, dictionary: Path) -> None:
+def check_fold(case: str, config: Path) -> None:
+    """Verify that the checkpoint's training config held out this subject."""
+    data = yaml.safe_load(config.read_text())['data']
+    if data['val_case_ids'] != [case] or case in data['train_case_ids']:
+        raise ValueError(f'{config} does not describe the {case} holdout.')
+
+
+def evaluate(
+    index: int, root: Path, checkpoint: Path, radial: Path, dictionary: Path, fold_config: Path | None = None
+) -> None:
     """Export masked per-slice metrics without a T2 cap, plus example maps and scores."""
     case = f'case{index:03d}'
+    check_fold(case, fold_config if fold_config is not None else checkpoint.with_name('config.yaml'))
     output = root / case
     output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(3)
@@ -108,5 +119,6 @@ if __name__ == '__main__':
     parser.add_argument('checkpoint', type=Path)
     parser.add_argument('--radial', type=Path, required=True)
     parser.add_argument('--dictionary', type=Path, required=True)
+    parser.add_argument('--fold-config', type=Path, help='Saved training config, if not next to the checkpoint.')
     args = parser.parse_args()
-    evaluate(args.index, args.root, args.checkpoint, args.radial, args.dictionary)
+    evaluate(args.index, args.root, args.checkpoint, args.radial, args.dictionary, args.fold_config)
