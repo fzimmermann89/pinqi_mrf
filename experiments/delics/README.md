@@ -7,10 +7,13 @@ eight slabs per update, on-the-fly frame augmentation and noise with complex RMS
 from 0.002 to 0.01. Validation uses deterministic noise at 0.008 RMS, trims seven inferior
 and three superior slices per case and scores against the fitted 3D reference maps.
 
-Each fold holds out one of case000–case009. The held-out case is used to report the
-fold's result, so use the final EMA checkpoint rather than choosing an epoch on it.
-The base config uses OneCycle; `warmup-constant.yaml` selects the warmup and constant
-learning rate comparison. Both share the same data and split.
+Each fold holds out one of case000–case009. The fold config saves the latest EMA
+checkpoint without ranking checkpoints on the held-out case. The base config
+uses OneCycle. `warmup-constant.yaml` changes the schedule, peak learning rate,
+and EMA decay while keeping the same data and split.
+
+The radial inputs simulate undersampling and noise from full 3D reconstructions.
+Results measure agreement with the fitted references under that simulation.
 
 From the repository root, set these paths to the prepared data and dictionary:
 
