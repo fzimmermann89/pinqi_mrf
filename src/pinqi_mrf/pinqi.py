@@ -1,6 +1,7 @@
 """Backend reconstruction modules for PINQI-MRF."""
 
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import cast
 
@@ -56,6 +57,8 @@ class PINQI(torch.nn.Module):
         use_image_net: bool = True,
         use_parameter_net: bool = True,
         use_dictionary_match: bool = True,
+        use_signal_feedback: bool = True,
+        share_parameter_net: bool = True,
     ) -> None:
         """Initialize the model."""
         super().__init__()
@@ -92,6 +95,11 @@ class PINQI(torch.nn.Module):
             n_features=n_features_image_net,
             cond_dim=128,
         )
+        self.extra_parameter_nets = (
+            torch.nn.ModuleList(torch.compile(deepcopy(self.parameter_net)) for _ in range(1, n_iterations))
+            if use_parameter_net and not share_parameter_net
+            else torch.nn.ModuleList()
+        )
         self.parameter_net = cast(mr2.nn.nets.UNet, torch.compile(self.parameter_net))
         self.image_net = cast(mr2.nn.nets.UNet, torch.compile(self.image_net))
         lambdas_raw = torch.ones(n_iterations, 2 + self.config.n_parameter_priors)
@@ -103,6 +111,7 @@ class PINQI(torch.nn.Module):
         self.use_image_net = use_image_net
         self.use_parameter_net = use_parameter_net
         self.use_dictionary_match = use_dictionary_match
+        self.use_signal_feedback = use_signal_feedback
         self.parameter_ranges = parameter_ranges
         self.iteration_embedding = torch.nn.Embedding(n_iterations, 128)
         self.nonlinear_solver = mr2.operators.DifferentiableDictionaryMatchOp(
@@ -254,8 +263,13 @@ class PINQI(torch.nn.Module):
             'batch time 1 1 y x complex -> batch (time complex) y x',
         )
         cond = self.iteration_embedding(torch.tensor(iteration, device=image.device))[None]
+        net = (
+            self.extra_parameter_nets[iteration - 1]
+            if iteration > 0 and self.extra_parameter_nets
+            else self.parameter_net
+        )
         with torch.autocast(device_type=image.device.type, dtype=torch.bfloat16):
-            parameters = self.parameter_net(image_real.contiguous(), cond=cond)
+            parameters = net(image_real.contiguous(), cond=cond)
         parameters = parameters.float()
         parameters = einops.rearrange(parameters, 'batch parameters y x -> parameters batch 1 1 y x')
         m0 = torch.complex(5.0 * torch.tanh(parameters[0]), 5.0 * torch.tanh(parameters[1]))
@@ -296,8 +310,10 @@ class PINQI(torch.nn.Module):
         csm_initial: torch.Tensor,
         subspace_gram: mr2.operators.LinearOperator,
         weight_scale: torch.Tensor | None = None,
+        *,
+        final_parameters_only: bool = False,
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], torch.Tensor]:
-        """Apply the unrolled PINQI reconstruction."""
+        """Apply PINQI, optionally skipping intermediate fits when feedback is off."""
         csm_current = csm_initial
         input_scale: torch.Tensor | None = None
         rhs, normal_op = self.get_normal_equations(coil_rhs, csm_current, subspace_gram)
@@ -344,43 +360,49 @@ class PINQI(torch.nn.Module):
             else:
                 lambda_image = torch.zeros_like(lambda_image)
                 image_reg = images[-1]
-            images.extend(linear_solver(lambda_image, lambda_q, image_reg, signal, rhs))
-            if len(lambda_parameters) != self.config.n_parameter_priors:
-                raise RuntimeError('Number of parameter prior weights must match the parameter prior tuple.')
-            parameter_reg = self.get_parameter_reg(images[-1], iteration) if self.use_parameter_net else None
-            if self.weight_scaling:
-                lambda_parameters = tuple(
-                    lambda_parameter * scale.to(lambda_parameter)
-                    for lambda_parameter, scale in zip(
-                        lambda_parameters,
-                        self.prior_weight_scale,
-                        strict=True,
+            signal_target = signal
+            if iteration > 0 and not self.use_signal_feedback:
+                # The first signal target comes from initialization, not from a parameter fit.
+                lambda_q = torch.zeros_like(lambda_q)
+                signal_target = images[-1]
+            images.extend(linear_solver(lambda_image, lambda_q, image_reg, signal_target, rhs))
+            if self.use_signal_feedback or not final_parameters_only or iteration == len(self.lambdas_raw) - 1:
+                if len(lambda_parameters) != self.config.n_parameter_priors:
+                    raise RuntimeError('Number of parameter prior weights must match the parameter prior tuple.')
+                parameter_reg = self.get_parameter_reg(images[-1], iteration) if self.use_parameter_net else None
+                if self.weight_scaling:
+                    lambda_parameters = tuple(
+                        lambda_parameter * scale.to(lambda_parameter)
+                        for lambda_parameter, scale in zip(
+                            lambda_parameters,
+                            self.prior_weight_scale,
+                            strict=True,
+                        )
                     )
-                )
-            if not self.use_parameter_net:
-                parameter, signal = self.nonlinear_solver(images[-1].swapaxes(0, 1), return_signal=True)
-                parameter = self.project_parameters(parameter)
-                signal = signal.swapaxes(0, 1)
-            elif self.use_dictionary_match:
-                if parameter_reg is None:
-                    raise RuntimeError('Parameter prior is required when use_parameter_net=True.')
-                parameter, signal = self.nonlinear_solver(
-                    images[-1].swapaxes(0, 1),
-                    prior=parameter_reg,
-                    prior_precision=tuple(lambda_parameters),
-                    return_signal=True,
-                )
-                parameter = self.project_parameters(parameter)
-                signal = signal.swapaxes(0, 1)
-            else:
-                if parameter_reg is None:
-                    raise RuntimeError('Direct parameter prediction requires use_parameter_net=True.')
-                parameter = self.project_parameters(parameter_reg)
-                (signal,) = self.signalmodel(*parameter)
-                signal = signal.swapaxes(0, 1)
-            if phase is not None:
-                parameter = (parameter[0] * phase.conj(), *parameter[1:])
-            parameters.append(parameter)
+                if not self.use_parameter_net:
+                    parameter, signal = self.nonlinear_solver(images[-1].swapaxes(0, 1), return_signal=True)
+                    parameter = self.project_parameters(parameter)
+                    signal = signal.swapaxes(0, 1)
+                elif self.use_dictionary_match:
+                    if parameter_reg is None:
+                        raise RuntimeError('Parameter prior is required when use_parameter_net=True.')
+                    parameter, signal = self.nonlinear_solver(
+                        images[-1].swapaxes(0, 1),
+                        prior=parameter_reg,
+                        prior_precision=tuple(lambda_parameters),
+                        return_signal=True,
+                    )
+                    parameter = self.project_parameters(parameter)
+                    signal = signal.swapaxes(0, 1)
+                else:
+                    if parameter_reg is None:
+                        raise RuntimeError('Direct parameter prediction requires use_parameter_net=True.')
+                    parameter = self.project_parameters(parameter_reg)
+                    (signal,) = self.signalmodel(*parameter)
+                    signal = signal.swapaxes(0, 1)
+                if phase is not None:
+                    parameter = (parameter[0] * phase.conj(), *parameter[1:])
+                parameters.append(parameter)
             csm_output = csm_current
             if iteration in self.config.csm_refinement_iterations:
                 (csm_low,) = csm_refinement_solver(
