@@ -1,0 +1,71 @@
+# Subspace MoDL, fold with case000 held out. Folds, caches and dictionary follow
+# experiments/20261123-x3-loo-320/LOO320-case000.yaml; the recipe follows MoDL.
+seed_everything: 42
+data:
+  folder: data/delics/radial
+  frame_folder: data/delics/frames
+  frame_coils: 8
+  frame_timepoints: 320
+  # One training noise level, equal to the evaluation level.
+  frame_noise:
+  - 0.008
+  - 0.008
+  delics_batch_size: 1
+  num_workers: 2
+  size: 256
+  train_case_ids:
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case006
+  - case007
+  - case008
+  - case009
+  # Not read during training: the module has no validation step.
+  val_case_ids:
+  - case000
+model:
+  reference_dictionary: data/delics/dictionary-two.mat
+  relaxation_bounds:
+  - - 0.02
+    - 5.0
+  - - 0.01
+    - 4.0
+  parameter_ranges:
+  - - -1.0
+    - 1.0
+    - 360
+  - - -1.0
+    - 1.0
+    - 220
+  n_subspace_coefficients: 10
+  n_timepoints: 320
+  image_size: 256
+  n_readout_samples: 256
+  n_iterations: 10
+  n_layers: 5
+  n_filters: 64
+  lambda_initial: 0.05
+  cg_iterations: 10
+  cg_tolerance: 1.0e-05
+  lr: 0.001
+  # Second stage: last.ckpt of the single-iteration model of this fold.
+  initial_checkpoint: null
+  nonlinear_solver_batch_size: 2048
+trainer:
+  accelerator: gpu
+  devices: 1
+  precision: 32-true
+  max_epochs: 50
+  gradient_clip_algorithm: value
+  gradient_clip_val: 1.0
+  log_every_n_steps: 10
+  default_root_dir: checkpoints/MoDL-case000
+  callbacks:
+  - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+    init_args:
+      dirpath: checkpoints/MoDL-case000
+      save_top_k: 0
+      save_last: true

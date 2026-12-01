@@ -1,0 +1,85 @@
+# Fang SCQ_S, fold with case000 held out. The other folds swap the case lists and the run directory.
+# The data section equals that of experiments/20261123-x3-loo-320/LOO320-case000.yaml.
+data:
+  brainweb_loss_weight: 0.0
+  delics_batch_size: 8
+  folder: data/delics/radial
+  frame_coils: 8
+  frame_folder: data/delics/frames
+  frame_noise:
+  - 0.002
+  - 0.01
+  frame_timepoints: 320
+  n_coils: 8
+  num_workers: 2
+  size: 256
+  train_case_ids:
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case006
+  - case007
+  - case008
+  - case009
+  val_batch_size: 1
+  val_case_ids:
+  - case000
+  val_slice_trim:
+  - 7
+  - 3
+  val_noise_std: 0.008
+model:
+  # Dictionary, grid and bounds define the temporal basis shared with all other rows.
+  reference_dictionary: data/delics/dictionary-two.mat
+  image_size: 256
+  n_readout_samples: 256
+  n_subspace_coefficients: 10
+  n_timepoints: 320
+  relaxation_bounds:
+  - - 0.02
+    - 5.0
+  - - 0.01
+    - 4.0
+  parameter_ranges:
+  - - -1.0
+    - 1.0
+    - 360
+  - - -1.0
+    - 1.0
+    - 220
+  # Fang et al.: Adam, 2e-4, patches of 64x64, batches of 32 (8 slices x 4 patches).
+  lr: 0.0002
+  n_features: 64
+  patch_size: 64
+  patches_per_slice: 4
+  output_scales:
+  - 5.0
+  - 0.5
+seed_everything: 42
+trainer:
+  accelerator: gpu
+  devices: 1
+  precision: 32-true
+  # 200 epochs at the initial rate, 200 with linear decay.
+  max_epochs: 400
+  check_val_every_n_epoch: 10
+  num_sanity_val_steps: 1
+  log_every_n_steps: 10
+  default_root_dir: checkpoints/Fang320-case000
+  logger:
+    class_path: lightning.pytorch.loggers.WandbLogger
+    init_args:
+      project: pinqi-mrf
+      name: Fang320-case000
+      save_dir: logs
+  callbacks:
+  - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+  # Final weights only: no checkpoint is chosen on the held-out subject.
+  - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+    init_args:
+      dirpath: checkpoints/Fang320-case000
+      save_top_k: 0
+      save_last: true
+      save_on_train_epoch_end: true

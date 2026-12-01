@@ -1,0 +1,68 @@
+# SuperMRF, fold with case000 held out. Data and acquisition entries equal the PINQI LOO320-case000 config.
+data:
+  delics_batch_size: 4
+  folder: data/delics/radial
+  frame_coils: 8
+  frame_folder: data/delics/frames
+  frame_noise:
+  - 0.002
+  - 0.01
+  frame_timepoints: 320
+  n_coils: 8
+  num_workers: 2
+  size: 256
+  train_case_ids:
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case006
+  - case007
+  - case008
+  - case009
+  val_batch_size: 1
+  # Monitoring only: no checkpoint or hyperparameter is selected on this subject.
+  val_case_ids:
+  - case000
+  val_slice_trim:
+  - 7
+  - 3
+  val_noise_std: 0.008
+model:
+  reference_dictionary: data/delics/dictionary-two.mat
+  image_size: 256
+  n_coils: 8
+  n_compressed_coils: 8
+  n_readout_samples: 256
+  n_subspace_coefficients: 10
+  n_timepoints: 320
+  relaxation_bounds:
+  - - 0.02
+    - 5.0
+  - - 0.01
+    - 4.0
+  parameter_ranges:
+  - - -1.0
+    - 1.0
+    - 360
+  - - -1.0
+    - 1.0
+    - 220
+  # SuperMRF
+  n_features: 256
+  n_input_coefficients: 3
+  signal_loss_weight: 1.0
+  consistency_loss_weight: 1.0
+  lr: 0.0001
+  weight_decay: 0.0001
+  lr_decay_epoch_fraction: 0.8
+  lr_decay_factor: 0.2
+seed_everything: 42
+trainer:
+  accelerator: gpu
+  devices: 1
+  log_every_n_steps: 10
+  max_epochs: 100
+  num_sanity_val_steps: 1
+  precision: 32-true

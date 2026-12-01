@@ -1,0 +1,461 @@
+"""SuperMRF comparator for radial multicoil DELICS (Li et al., QIMS 2025, doi:10.21037/qims-23-1819).
+
+Independent reimplementation from the paper text and Figure 1; no author code was available.
+See ``README.md`` in this directory for provenance, adaptations and open ambiguities.
+"""
+
+from collections.abc import Callable
+from typing import Any, cast
+
+import einops
+import h5py
+import lightning.pytorch as pl
+import mr2
+import numpy as np
+import torch
+from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
+from mr2.utils.filters import uniform_filter
+
+from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.train import BaseModule
+
+
+class SuperMRFNet(torch.nn.Module):
+    """Ten-layer residual encoder-decoder of SuperMRF (Figure 1 of the paper).
+
+    Five ``CONV + ReLU`` blocks (``n256k3s1p1``), four ``DECONV + ReLU`` blocks
+    (``n256k3s1p'1``) and one final ``DECONV`` (``n{targets}k3s1p'1``) without
+    activation. All layers keep the spatial size, so the receptive field is 21 x 21,
+    which equals the published training patch. The outputs of encoder blocks 4, 3, 2
+    and 1 are added to the outputs of decoder layers 1, 2, 3 and 4 before their ReLU.
+    """
+
+    def __init__(self, n_channels_in: int, n_channels_out: int, n_features: int = 256) -> None:
+        """Initialize the network.
+
+        Parameters
+        ----------
+        n_channels_in
+            Number of real input channels, two per complex coefficient image.
+        n_channels_out
+            Number of real output maps.
+        n_features
+            Number of filters per hidden layer.
+        """
+        super().__init__()
+        self.encoder = torch.nn.ModuleList(
+            torch.nn.Conv2d(n_channels_in if layer == 0 else n_features, n_features, kernel_size=3, padding=1)
+            for layer in range(5)
+        )
+        self.decoder = torch.nn.ModuleList(
+            torch.nn.ConvTranspose2d(n_features, n_features, kernel_size=3, padding=1) for _ in range(4)
+        )
+        self.output = torch.nn.ConvTranspose2d(n_features, n_channels_out, kernel_size=3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Map coefficient images to parameter maps.
+
+        Parameters
+        ----------
+        x
+            Real input with shape `(batch, n_channels_in, y, x)`.
+
+        Returns
+        -------
+            Real output with shape `(batch, n_channels_out, y, x)`.
+        """
+        skips = []
+        for convolution in self.encoder:
+            x = torch.nn.functional.relu(convolution(x))
+            skips.append(x)
+        skips.pop()
+        for deconvolution in self.decoder:
+            x = torch.nn.functional.relu(deconvolution(x) + skips.pop())
+        return self.output(x)
+
+
+def smooth_phase(image: torch.Tensor, width: int = 11) -> torch.Tensor:
+    """Return the unit phase of a spatially box-filtered complex image; one where the filtered image vanishes."""
+    smooth = uniform_filter(image, width, dim=(-2, -1))
+    magnitude = smooth.abs()
+    return torch.where(magnitude > 0, smooth / magnitude.clamp_min(1e-30), 1.0)
+
+
+class SuperMRFModule(BaseModule):
+    r"""Train and apply SuperMRF on radial multicoil DELICS data.
+
+    The network maps three coefficient images of the density-compensated radial adjoint to
+    :math:`T_1`, :math:`T_2` and complex :math:`M_0`. With the fingerprint interpolant
+    :math:`B`, the first three temporal basis vectors :math:`U` and
+
+    .. math::
+        S = g^{-1} C^H A^H W A C
+
+    (sensitivities :math:`C`, per-frame radial NUFFT :math:`A`, density compensation
+    :math:`W`, smooth-image gain :math:`g` of :math:`A^H W A`), training minimizes
+
+    .. math::
+        L = L_1(q, q^*) + \lambda_2 L_2(U^H B(q), U^H B(q^*)) + \lambda_3 L_3(U^H S B(q), U^H S B(q^*)).
+
+    Inference is one adjoint and one feedforward pass; no dictionary or iteration is used.
+    The Toeplitz operators, PINQI networks and CG baseline of the base class are not used.
+    """
+
+    scales: torch.Tensor
+
+    def __init__(
+        self,
+        n_features: int = 256,
+        n_input_coefficients: int = 3,
+        signal_loss_weight: float = 1.0,
+        consistency_loss_weight: float = 1.0,
+        lr_decay_epoch_fraction: float = 0.8,
+        lr_decay_factor: float = 0.2,
+        **kwargs: object,
+    ) -> None:
+        r"""Initialize SuperMRF on the shared signal model, trajectory and validation metrics.
+
+        Parameters
+        ----------
+        n_features
+            Number of filters per hidden layer.
+        n_input_coefficients
+            Number of leading temporal coefficients in the network input and in the signal losses.
+        signal_loss_weight
+            Weight :math:`\lambda_2` of the synthesized clean coefficient loss.
+        consistency_loss_weight
+            Weight :math:`\lambda_3` of the synthesized loss after radial sampling and adjoint reconstruction.
+        lr_decay_epoch_fraction
+            Fraction of the epochs after which the learning rate is reduced once.
+        lr_decay_factor
+            Factor of the learning-rate reduction.
+        **kwargs
+            Arguments of the shared base module. Signal model, trajectory, coil calibration,
+            ``lr`` and ``weight_decay`` are used; PINQI network, loss and EMA arguments are not.
+        """
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        if not 1 <= n_input_coefficients <= self.hparams.n_subspace_coefficients:
+            raise ValueError('n_input_coefficients must be between 1 and n_subspace_coefficients.')
+        self.save_hyperparameters(
+            {
+                'n_features': n_features,
+                'n_input_coefficients': n_input_coefficients,
+                'signal_loss_weight': signal_loss_weight,
+                'consistency_loss_weight': consistency_loss_weight,
+                'lr_decay_epoch_fraction': lr_decay_epoch_fraction,
+                'lr_decay_factor': lr_decay_factor,
+            }
+        )
+        # Built by the shared base class, but neither trained, stored nor called here.
+        del self.pinqi, self.pinqi_ema, self.baseline
+        self.net = SuperMRFNet(2 * n_input_coefficients, 4, n_features)
+        # Normalization of T1 (s), T2 (s) and |M0|, set from training references and stored in the checkpoint.
+        self.register_buffer('scales', torch.full((3,), torch.nan))
+        self._encoding: tuple[mr2.operators.NonUniformFastFourierOp, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        self._encoding = None
+        self._fingerprints: torch.Tensor | None = None
+
+    def on_fit_start(self) -> None:
+        """Set the map normalization from the reference maps of the training subjects only."""
+        data = cast(Any, self.trainer).datamodule
+        if getattr(data, 'brainweb_loss_weight', 0):
+            raise ValueError('SuperMRF is trained on DELICS only; set brainweb_loss_weight to 0.')
+        if torch.isfinite(self.scales).all():
+            return
+        dataset = data.delics_train_dataset
+        values: list[list[torch.Tensor]] = [[], [], []]
+        for file_index, (path, _case) in enumerate(dataset.files):
+            slices = sorted(slice_index for file, slice_index in dataset.samples if file == file_index)
+            with h5py.File(path, 'r') as handle:
+                t1 = torch.as_tensor(handle['reference_t1'][slices], dtype=torch.float32)
+                t2 = torch.as_tensor(handle['reference_t2'][slices], dtype=torch.float32)
+                m0 = torch.as_tensor(handle['reference_m0'][slices], dtype=torch.complex64)
+                mask = self._parameter_mask(torch.as_tensor(handle['mask'][slices], dtype=torch.bool), t1, t2, m0)
+            for store, parameter in zip(values, (t1, t2, m0.abs()), strict=True):
+                store.append(parameter[mask])
+        if not sum(len(value) for value in values[0]):
+            raise ValueError('The training references contain no tissue voxel.')
+        scales = [np.quantile(torch.cat(value).numpy(), 0.99) for value in values]
+        self.scales.copy_(torch.tensor(scales, dtype=torch.float32))
+
+    def on_validation_start(self) -> None:
+        """Skip the Toeplitz setup of the base class."""
+
+    def encoding(
+        self,
+    ) -> tuple[mr2.operators.NonUniformFastFourierOp, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the explicit radial NUFFT, density compensation, temporal basis and adjoint gain.
+
+        Returns
+        -------
+            The per-frame NUFFT, the density compensation with shape `(readout,)`,
+            the orthonormal temporal basis with shape `(time, coefficient)` and the gain of
+            the frame-averaged density-compensated normal operator on a smooth image.
+        """
+        if self._encoding is None or self._encoding[1].device != self.device:
+            acquisition = self.acquisition.to(self.device)
+            nufft = mr2.operators.NonUniformFastFourierOp(
+                direction=(-2, -1),
+                recon_matrix=self.matrix_size,
+                encoding_matrix=self.matrix_size,
+                traj=acquisition.trajectory,
+            )
+            # Ramp weights with the centre sample weighted by its share of the central disc. The shared
+            # analytic DCF gives the centre the weight of its neighbours, which adds an image offset.
+            radius = (
+                (torch.arange(self.hparams.n_readout_samples, device=self.device) - self.hparams.n_readout_samples // 2)
+                .abs()
+                .float()
+            )
+            dcf = torch.where(radius > 0, radius, 0.25)
+            basis = self.signalmodel.pca.compression_matrix.mH
+            basis = basis.squeeze(tuple(range(basis.ndim - 2)))
+            # Calibrate the gain on a broad Gaussian: the frame-averaged adjoint then reproduces smooth images.
+            y, x = torch.meshgrid(
+                *(torch.arange(size, device=self.device) - size // 2 for size in self.matrix_size.zyx[1:]),
+                indexing='ij',
+            )
+            smooth = torch.exp(-(x.square() + y.square()) / (2 * (len(radius) / 8) ** 2)).to(torch.complex64)
+            with torch.no_grad():
+                (response,) = nufft.H(nufft(smooth.expand(len(basis), 1, 1, -1, -1))[0] * dcf)
+                gain = (smooth * response.mean(0)).real.sum() / smooth.real.square().sum()
+            self._encoding = (nufft, dcf, basis, gain)
+        return self._encoding
+
+    def adjoint(self, kspace: torch.Tensor) -> torch.Tensor:
+        """Apply the density-compensated adjoint NUFFT and project onto the temporal basis.
+
+        Parameters
+        ----------
+        kspace
+            Radial data with shape `(batch, time, coil, 1, 1, readout)`.
+
+        Returns
+        -------
+            Coil coefficient images with shape `(batch, coefficient, coil, 1, y, x)`, with unit gain for smooth images.
+        """
+        nufft, dcf, basis, gain = self.encoding()
+        (frames,) = nufft.H(kspace[:, : len(basis)] * dcf)
+        return einops.einsum(basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x') / gain
+
+    def combine(self, coil_images: torch.Tensor, csm: torch.Tensor) -> torch.Tensor:
+        """Combine coils and keep the network coefficients, normalized by the training M0 scale.
+
+        Parameters
+        ----------
+        coil_images
+            Coil coefficient images with shape `(batch, coefficient, coil, 1, y, x)`.
+        csm
+            Coil sensitivity maps with shape `(batch, coil, 1, y, x)`.
+
+        Returns
+        -------
+            Coefficient images with shape `(batch, n_input_coefficients, y, x)`.
+        """
+        coil_images = coil_images[:, : self.hparams.n_input_coefficients]
+        return (csm[:, None].conj() * coil_images).sum(2)[:, :, 0] / self.scales[2]
+
+    def sample(self, signal: torch.Tensor, csm: torch.Tensor) -> torch.Tensor:
+        """Apply radial sampling and the adjoint reconstruction of the network input to clean coefficients.
+
+        Parameters
+        ----------
+        signal
+            Clean coefficient images in units of the M0 scale, with shape `(batch, coefficient, y, x)`.
+        csm
+            Coil sensitivity maps with shape `(batch, coil, 1, y, x)`.
+
+        Returns
+        -------
+            Aliased coefficient images with shape `(batch, n_input_coefficients, y, x)`.
+        """
+        nufft, _, basis, _ = self.encoding()
+        coil_signal = csm[:, None] * signal[:, :, None, None] * self.scales[2]
+        frames = einops.einsum(basis, coil_signal, 'time coeff, batch coeff coil z y x -> batch time coil z y x')
+        (kspace,) = nufft(frames)
+        return self.combine(self.adjoint(kspace), csm)
+
+    def estimate_maps(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply the network to adjoint coefficient images.
+
+        Parameters
+        ----------
+        image
+            Adjoint coefficient images with shape `(batch, n_input_coefficients, y, x)`.
+
+        Returns
+        -------
+            Complex :math:`M_0` in units of the M0 scale, :math:`T_1` and :math:`T_2` in
+            seconds, each with shape `(batch, y, x)`.
+        """
+        if not torch.isfinite(self.scales).all():
+            raise RuntimeError('The map normalization is unset; fit the model or load a trained checkpoint.')
+        channels = einops.rearrange(torch.view_as_real(image), 'batch coeff y x complex -> batch (coeff complex) y x')
+        t1, t2, m0_real, m0_imag = self.net(channels).unbind(1)
+        return torch.complex(m0_real, m0_imag), t1 * self.scales[0], t2 * self.scales[1]
+
+    def synthesize(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
+        """Interpolate DELICS fingerprints in the common temporal subspace.
+
+        This is the bilinear interpolant of the shared ``SubspaceLookup`` in normalized
+        log-time coordinates, evaluated with four table entries per voxel so that
+        gradients of full slices fit in memory. The table is read from the signal model
+        at first use, after any checkpoint has been restored.
+
+        Parameters
+        ----------
+        m0
+            Complex :math:`M_0` with shape `(batch, y, x)`.
+        t1
+            :math:`T_1` in seconds with shape `(batch, y, x)`; clamped to the relaxation bounds.
+        t2
+            :math:`T_2` in seconds with shape `(batch, y, x)`; clamped to the relaxation bounds.
+
+        Returns
+        -------
+            Clean coefficient images with shape `(batch, coefficient, y, x)`.
+        """
+        if self._fingerprints is None or self._fingerprints.device != m0.device:
+            axes = [torch.linspace(*axis, device=m0.device) for axis in self.hparams.parameter_ranges]
+            unit = torch.ones((), dtype=torch.complex64, device=m0.device)
+            with torch.no_grad():
+                table = torch.cat(
+                    [self.signalmodel(unit, rows[:, None], axes[1][None])[0] for rows in axes[0].split(16)], dim=1
+                ).reshape(-1, len(axes[0]), len(axes[1]))
+            self._fingerprints = torch.cat([table.real, table.imag])[None]
+        coordinates = [
+            2 * (coordinate - minimum) / (maximum - minimum) - 1
+            for coordinate, (minimum, maximum, _) in zip(
+                self.parameter_transform.physical_to_normalized(t1, t2), self.hparams.parameter_ranges, strict=True
+            )
+        ]
+        grid = torch.stack(coordinates[::-1], dim=-1).flatten(0, 1)[None]
+        values = torch.nn.functional.grid_sample(self._fingerprints, grid, padding_mode='border', align_corners=True)
+        fingerprint = torch.complex(*values[0].unflatten(0, (2, -1)).unbind(0)).unflatten(1, m0.shape[:2])
+        return (m0 * fingerprint).movedim(0, 1)
+
+    def forward(self, kspace: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:  # type: ignore[override]
+        """Estimate parameter maps from radial k-space with one adjoint and one feedforward pass.
+
+        Parameters
+        ----------
+        kspace
+            Radial data with shape `(batch, time, coil, 1, 1, readout)`.
+
+        Returns
+        -------
+            Complex :math:`M_0` in signal units, :math:`T_1` and :math:`T_2` in seconds
+            clamped to the relaxation bounds, each with shape `(batch, y, x)`.
+        """
+        coil_images = self.adjoint(kspace)
+        m0, t1, t2 = self.estimate_maps(self.combine(coil_images, self.estimate_initial_csm(coil_images)))
+        (t1_bounds, t2_bounds) = self.hparams.relaxation_bounds
+        return m0 * self.scales[2], t1.clamp(*t1_bounds), t2.clamp(*t2_bounds)
+
+    @torch.no_grad()
+    def on_after_batch_transfer(self, batch: Any, dataloader_idx: int) -> Any:  # noqa: ANN401
+        """Encode training coil frames with the explicit radial NUFFT and add white k-space noise."""
+        _ = dataloader_idx
+        if self.training and isinstance(batch, dict) and 'frames' in batch.get('delics', {}):
+            sample = batch['delics']
+            (kspace,) = self.encoding()[0](sample.pop('frames').to(torch.complex64)[:, :, :, None])
+            sample['kspace'] = kspace + sample['noise_std'].reshape(-1, 1, 1, 1, 1, 1) * torch.randn_like(kspace)
+        return batch
+
+    def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor:
+        """Evaluate the three SuperMRF losses on full training slices."""
+        reference = batch['delics']
+        coil_images = self.adjoint(reference['kspace'])
+        csm = self.estimate_initial_csm(coil_images)
+        image = self.combine(coil_images, csm)
+        m0, t1, t2 = self.estimate_maps(image)
+        signal = self.synthesize(m0, t1, t2)
+        aliased = self.sample(signal, csm)
+
+        with torch.no_grad():
+            tissue = reference['mask'].bool() & torch.isfinite(reference['t1']) & torch.isfinite(reference['t2'])
+            tissue = tissue & torch.isfinite(reference['m0'].abs())
+            mask = self._parameter_mask(tissue, reference['t1'], reference['t2'], reference['m0'])
+            target_t1 = torch.where(tissue, reference['t1'], 1.0)
+            target_t2 = torch.where(tissue, reference['t2'], 1.0)
+            target_m0 = torch.where(tissue, reference['m0'], 0.0) / self.scales[2]
+            target_signal = self.synthesize(target_m0, target_t1, target_t2)
+            # The reference M0 phase follows other sensitivities; rotate it smoothly into the input gauge.
+            n_signal = self.hparams.n_input_coefficients
+            gauge = smooth_phase((image * target_signal[:, :n_signal].conj()).sum(1))
+            target_m0 = target_m0 * gauge
+            target_signal = target_signal * gauge[:, None]
+            target_aliased = self.sample(target_signal, csm)
+
+        # Relaxation errors average over supervised voxels (none: zero); all other errors over all voxels.
+        count = mask.sum().clamp_min(1)
+        loss_maps = (
+            torch.where(mask, (t1 - target_t1) / self.scales[0], 0.0).square().sum()
+            + torch.where(mask, (t2 - target_t2) / self.scales[1], 0.0).square().sum()
+        ) / count + (m0 - target_m0).abs().square().mean()
+        loss_signal = (signal[:, :n_signal] - target_signal[:, :n_signal]).abs().square().sum(1).mean()
+        loss_consistency = (aliased - target_aliased).abs().square().sum(1).mean()
+        loss = (
+            loss_maps
+            + self.hparams.signal_loss_weight * loss_signal
+            + self.hparams.consistency_loss_weight * loss_consistency
+        )
+        if not torch.isfinite(loss):
+            raise RuntimeError('Non-finite SuperMRF training loss.')
+        self.log_dict(
+            {
+                'train/loss_maps': loss_maps,
+                'train/loss_signal': loss_signal,
+                'train/loss_consistency': loss_consistency,
+            },
+            on_epoch=True,
+            batch_size=len(mask),
+        )
+        self.log('train/loss', loss, on_epoch=True, prog_bar=True, batch_size=len(mask))
+        return loss
+
+    def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int, dataloader_idx: int) -> None:
+        """Log unclipped validation metrics of the comparator alone, for monitoring."""
+        m0, t1, t2 = (parameter[:, None, None] for parameter in self(batch['kspace']))
+        parameters = (m0, *self.parameter_transform.physical_to_normalized(t1, t2))
+        mask = batch['mask'].bool()
+        reference_m0 = batch['reference_m0'][:, None, None]
+        result = self.evaluate_parameter_validation(
+            parameters,
+            parameters,
+            mask,
+            batch['reference_t1'][:, None, None],
+            batch['reference_t2'][:, None, None],
+            reference_m0,
+        )
+        prefix = f'val_{dataloader_idx}'
+        metrics = self.parameter_validation_metrics(prefix, result)
+        self.log_dict(
+            {key: value for key, value in metrics.items() if 'baseline' not in key},
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=len(mask),
+            add_dataloader_idx=False,
+        )
+        if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
+            self._store_validation_images(prefix, result, mask, reference_m0, m0, m0)
+
+    def optimizer_step(
+        self,
+        epoch: int,
+        batch_idx: int,
+        optimizer: torch.optim.Optimizer | LightningOptimizer,
+        optimizer_closure: Callable[[], Any] | None = None,
+    ) -> None:
+        """Update the weights without the EMA of the shared PINQI module."""
+        pl.LightningModule.optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure)
+
+    def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
+        """Use Adam with L2 weight decay and one late learning-rate step, as published."""
+        optimizer = torch.optim.Adam(
+            self.net.parameters(), lr=self.hparams.lr, betas=(0.9, 0.999), weight_decay=self.hparams.weight_decay
+        )
+        milestone = round(self.hparams.lr_decay_epoch_fraction * cast(int, self.trainer.max_epochs))
+        scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, [milestone], gamma=self.hparams.lr_decay_factor)
+        return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'epoch'}}
