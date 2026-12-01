@@ -1,3 +1,4 @@
+save_best_checkpoint: false
 data:
   brainweb_loss_weight: 0.0
   delics_batch_size: 8
