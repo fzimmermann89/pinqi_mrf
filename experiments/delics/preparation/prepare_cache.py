@@ -19,6 +19,20 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
     device = torch.device('cuda')
     source_path = source_folder / f'reconstructions_rovir_{case}.h5'
     reference_path = source_folder / f'reference_maps_{case}.h5'
+    with h5py.File(source_path) as source, h5py.File(reference_path) as reference:
+        if not source.attrs.get('complete', False) or not reference.attrs.get('complete', False):
+            raise ValueError(f'Incomplete source: {case}')
+        if source.attrs['case'] != case or reference.attrs.get('case', case) != case:
+            raise ValueError(f'Subject does not match the source or reference: {case}.')
+        if 'reconstruction_id' in source.attrs:
+            same_reconstruction = source.attrs['reconstruction_id'] == reference.attrs.get('reconstruction_id')
+        else:
+            same_reconstruction = Path(reference.attrs['source']).resolve() == source_path.resolve()
+        if not same_reconstruction:
+            raise ValueError(f'Reference maps were fitted from a different reconstruction: {case}.')
+        if source.attrs['dictionary_sha256'] != reference.attrs['dictionary_sha256']:
+            raise ValueError('Frame/reference dictionaries differ.')
+        np.testing.assert_array_equal(source['slab_indices'][:], reference['slab_indices'][:])
     radial_path = output / 'radial' / f'delics_radial_{case}.h5'
     frame_path = output / 'frames' / f'{case}-t352-c8.h5'
     if radial_path.exists() and frame_path.exists():
@@ -49,11 +63,6 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
         h5py.File(radial_tmp, 'x') as target,
         h5py.File(frame_tmp, 'x') as cached,
     ):
-        if not source.attrs.get('complete', False) or not reference.attrs.get('complete', False):
-            raise ValueError(f'Incomplete source: {case}')
-        if source.attrs['dictionary_sha256'] != reference.attrs['dictionary_sha256']:
-            raise ValueError('Frame/reference dictionaries differ.')
-        np.testing.assert_array_equal(source['slab_indices'][:], reference['slab_indices'][:])
         n_slabs = len(source['slices'])
         create_output_file(
             target,

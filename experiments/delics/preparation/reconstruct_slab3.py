@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from uuid import uuid4
 
 import h5py
 import mrpro
@@ -584,6 +585,7 @@ with h5py.File(partial_file, 'x') as f:
     f.attrs['fov_shift_mm'] = fov_shift
     f.attrs['slice_profile'] = '0.5 1 1 0.5 per voxel, centres between voxels'
     f.attrs['case'] = case
+    f.attrs['reconstruction_id'] = uuid4().hex
     f.attrs['lambda_perp'] = lambda_perp
     f.attrs['lambda_mask'] = lambda_mask
     f.attrs['lambda_global'] = lambda_global

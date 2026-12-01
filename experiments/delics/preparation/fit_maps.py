@@ -62,7 +62,10 @@ def main() -> None:
             raise ValueError('Map fitting requires all 500 acquired frames')
         if not source.attrs.get('complete', False):
             raise ValueError('Source reconstruction is incomplete')
-        target.attrs['source'] = str(args.frames)
+        target.attrs['source'] = str(args.frames.resolve())
+        target.attrs['case'] = source.attrs['case']
+        if 'reconstruction_id' in source.attrs:
+            target.attrs['reconstruction_id'] = source.attrs['reconstruction_id']
         target.attrs['dictionary'] = str(args.dictionary) + ':I_two'
         with args.dictionary.open('rb') as stream:
             dictionary_sha256 = hashlib.file_digest(stream, 'sha256').hexdigest()
