@@ -17,3 +17,7 @@ python -m pinqi_mrf.cli finetune -c base.yaml -c configs/ablations/no-signal-fee
 | `no-dictionary-match.yaml` | Predict the parameter maps directly with the parameter network. The signal model still supplies feedback. |
 | `no-signal-feedback.yaml` | Send no fitted signal back to later image updates. Training still supervises the intermediate maps. |
 | `untied-parameter-net.yaml` | Give each iteration its own parameter network. The image network remains shared. |
+
+Use the same code revision for the reference run and every ablation. Train the
+untied variant from scratch: a checkpoint from the shared model contains no
+weights for the extra networks.
