@@ -24,7 +24,7 @@ def plot_comparison(examples: list[tuple[dict, dict]], output: Path) -> None:
         y, x = np.clip(center - [height // 2, width // 2], 0, np.array(m['mask'].shape) - [height, width])
         regions.append(np.s_[y : y + height, x : x + width])
 
-    bg = dict(bad='white')
+    bg = {'bad': 'white'}
     params = (
         ('t1', 'T₁', Colormap('crameri:lipari').to_matplotlib().with_extremes(**bg), 2.0, 0.3),
         ('t2', 'T₂', Colormap('crameri:navia').to_matplotlib().with_extremes(**bg), 0.2, 0.03),
