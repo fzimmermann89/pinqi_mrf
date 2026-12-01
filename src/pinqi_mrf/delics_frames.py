@@ -116,9 +116,9 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         self.noise = noise
         for file_index, (path, case) in enumerate(self.files):
             with h5py.File(path, 'r') as radial, h5py.File(self.cache_path(case), 'r') as cached:
-                if not all(handle.attrs.get('complete', True) for handle in (radial, cached)):
+                if not all(handle.attrs.get('complete', False) for handle in (radial, cached)):
                     raise ValueError(f'Incomplete radial or frame cache: {case}.')
-                if radial.attrs.get('reference_file') != cached.attrs.get('reference_file'):
+                if radial.attrs['reference_file'] != cached.attrs['reference_file']:
                     raise ValueError(f'Frame and radial caches use different references: {case}.')
                 provenance = (radial.attrs['kspace_scale'], radial.attrs['source_file'])
                 slab_scales = radial['slab_scale'][:] if 'slab_scale' in radial else None

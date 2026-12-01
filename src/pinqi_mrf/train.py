@@ -458,33 +458,42 @@ class BaseModule(pl.LightningModule):
             .detach()
         )
         m0_scale = m0_scale.reshape(-1, *([1] * (mask.ndim - 1)))
+        count = parameter_mask.flatten(1).sum(1).clamp_min(1)
         final_iteration = len(predictions) - 1
         for iteration, (prediction, weight) in enumerate(zip(predictions, self.hparams.loss_weights, strict=True)):
             prediction_parameters = tuple(parameter.squeeze(1, 2) for parameter in prediction)
-            component_losses = self.parameter_component_losses(
-                prediction_parameters, target_parameters, parameter_mask, m0_scale=m0_scale
-            )
             m0_difference = (prediction_parameters[0].abs() - target_m0) / m0_scale
-            count = parameter_mask.flatten(1).sum(1).clamp_min(1)
             inside_error = torch.where(parameter_mask, m0_difference.square(), 0.0)
-            component_losses[0] = (inside_error.flatten(1).sum(1) / count).mean()
+            m0_loss = (inside_error.flatten(1).sum(1) / count).mean()
             if self.hparams.relaxation_loss == 'log_l1':
-                component_losses[1:] = [
+                relaxation_losses = [
                     torch.nn.functional.l1_loss(prediction[parameter_mask], target[parameter_mask])
                     for prediction, target in zip(prediction_parameters[1:], target_parameters[1:], strict=True)
                 ]
-            elif self.hparams.relaxation_loss == 'hybrid':
-                component_losses[1] = torch.nn.functional.l1_loss(
-                    prediction_parameters[1][parameter_mask], target_parameters[1][parameter_mask]
-                )
             elif self.hparams.relaxation_loss == 'physical_l1':
                 physical_predictions = self.parameter_transform.normalized_to_physical(*prediction_parameters[1:])
-                component_losses[1:] = [
+                relaxation_losses = [
                     torch.nn.functional.l1_loss(prediction[parameter_mask], target[parameter_mask]) / scale
                     for prediction, target, scale in zip(
                         physical_predictions, (target_t1, target_t2), (3.0, 0.2), strict=True
                     )
                 ]
+            else:
+                relaxation_losses = [
+                    loss(prediction[parameter_mask], target[parameter_mask])
+                    for prediction, target, loss in zip(
+                        prediction_parameters[1:],
+                        target_parameters[1:],
+                        (
+                            torch.nn.functional.l1_loss
+                            if self.hparams.relaxation_loss == 'hybrid'
+                            else torch.nn.functional.mse_loss,
+                            torch.nn.functional.mse_loss,
+                        ),
+                        strict=True,
+                    )
+                ]
+            component_losses = [m0_loss, *relaxation_losses]
             parameter_loss = M0_LOSS_WEIGHT * component_losses[0]
             parameter_loss = parameter_loss + component_losses[1] + self.hparams.t2_loss_weight * component_losses[2]
             outside_error = torch.where(parameter_mask, 0.0, m0_difference.square())
@@ -552,23 +561,16 @@ class BaseModule(pl.LightningModule):
         predictions: ParameterTuple,
         targets: ParameterTuple,
         mask: torch.Tensor,
-        m0_scale: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Compute masked per-parameter losses.
 
         The first parameter is complex M0. Its phase is gauge dependent, so compare magnitudes only.
-        An optional reference RMS scale gives a relative M0 loss averaged equally across slices.
         """
         losses: list[torch.Tensor] = []
         for parameter_index, (prediction, target) in enumerate(zip(predictions, targets, strict=True)):
             target_is_complex = torch.is_complex(target)
             if parameter_index == 0 and target_is_complex:
-                if m0_scale is None:
-                    losses.append(torch.nn.functional.mse_loss(prediction[mask].abs(), target[mask].abs()))
-                else:
-                    difference = torch.where(mask, (prediction.abs() - target.abs()) / m0_scale, 0.0)
-                    count = mask.flatten(1).sum(1).clamp_min(1)
-                    losses.append((difference.square().flatten(1).sum(1) / count).mean())
+                losses.append(torch.nn.functional.mse_loss(prediction[mask].abs(), target[mask].abs()))
             elif target_is_complex:
                 losses.append(
                     torch.nn.functional.mse_loss(torch.view_as_real(prediction[mask]), torch.view_as_real(target[mask]))
