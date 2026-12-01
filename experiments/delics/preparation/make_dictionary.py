@@ -1,3 +1,5 @@
+# The command-line progress is recorded in the reconstruction logs.
+# ruff: noqa: T201
 """Generate 500 acquired echoes after two preceding DELICS RF trains."""
 
 import argparse

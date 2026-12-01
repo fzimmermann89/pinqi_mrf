@@ -1,3 +1,5 @@
+# The command-line progress is recorded in the reconstruction logs.
+# ruff: noqa: T201
 """Reconstruct the full Deli-CS acquisition and retain 40 three-millimetre slabs."""
 
 import argparse
@@ -11,10 +13,12 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from typing import TypeVar
 from uuid import uuid4
 
 import h5py
@@ -59,14 +63,14 @@ if args.n_compressed_coils < 8:
 mrpro_source = Path(mrpro.__file__).resolve().parent
 try:
     mrpro_git = ['git', '-C', str(mrpro_source)]
-    subprocess.run(
+    subprocess.run(  # noqa: S603
         [*mrpro_git, 'ls-files', '--error-unmatch', '__init__.py'],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    subprocess.run([*mrpro_git, 'diff', '--quiet', 'HEAD', '--', '.'], check=True)
-    mrpro_commit = subprocess.check_output(
+    subprocess.run([*mrpro_git, 'diff', '--quiet', 'HEAD', '--', '.'], check=True)  # noqa: S603
+    mrpro_commit = subprocess.check_output(  # noqa: S603
         [*mrpro_git, 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL
     ).strip()
 except subprocess.CalledProcessError:
@@ -104,7 +108,8 @@ keep_top_mm, n_keep = 30.0, 40  # saved: 40 slabs, the first centred at least 30
 def load(
     path: Path,
     case: str = 'case000',
-):
+) -> tuple[mrpro.data.KData, mrpro.data.DcfData, mrpro.data.KNoise, str]:
+    """Load the 3D acquisition, density weights, noise and trajectory digest."""
     matrix = mrpro.data.SpatialDimension(256, 256, 256)
 
     noise = torch.as_tensor(np.load(path / f'training/{case}/noise.npy'), dtype=torch.complex64)
@@ -139,7 +144,7 @@ def load(
     return kdata, dcf_data, knoise, hashlib.sha256(trajectory_bytes).hexdigest()
 
 
-print(f'Loading data ({str(input_path)}, {case}) ...')
+print(f'Loading data ({input_path!s}, {case}) ...')
 kdata, dcf_data, knoise, trajectory_sha256 = load(input_path, case)
 print('Whitening & Compressing coils...')
 kdata = kdata.prewhiten(knoise)
@@ -148,6 +153,8 @@ kdata = kdata.prewhiten(knoise)
 def get_rovir(
     input_path: Path, case: str, n_compressed_coils: int, reg: float
 ) -> tuple[mrpro.operators.EinsumOp, torch.Tensor]:
+    """Build the GRE-based ROVir projection and return its foreground region."""
+
     def load_gre(gre_path: Path | str, noise_path: Path | str) -> torch.Tensor:
         noise = torch.as_tensor(np.load(noise_path), dtype=torch.complex64)
 
@@ -160,9 +167,9 @@ def get_rovir(
         eye = torch.eye(len(raw), dtype=cov.dtype, device=cov.device)
         scale = cov.diagonal().real.mean().clamp_min(1e-12)
         cov = cov + 1e-6 * scale * eye
-        L = torch.linalg.cholesky(cov)
+        cholesky = torch.linalg.cholesky(cov)
         flat = img.flatten(1)
-        flat = torch.linalg.solve_triangular(L, flat, upper=False)
+        flat = torch.linalg.solve_triangular(cholesky, flat, upper=False)
         return flat.reshape(img.shape)
 
     def get_roi(
@@ -197,7 +204,7 @@ def get_rovir(
             mask_2d = labels == np.bincount(labels.ravel())[1:].argmax() + 1
         coords = np.argwhere(mask_2d)
         cy, cx = coords.mean(axis=0).round().astype(int) if len(coords) else (ny // 2, nx // 2)
-        side = max(8, min(int(round(target_fov_mm / gre_fov_mm * min(ny, nx))), ny, nx))
+        side = max(8, min(round(target_fov_mm / gre_fov_mm * min(ny, nx)), ny, nx))
         # Preserve the historical symmetric width and keep the box inside the calibration grid.
         half = side // 2
         cy = min(max(cy, half), ny - half)
@@ -298,13 +305,14 @@ n_z = kdata.header.recon_matrix.z
 fov_shift = round(vertex_mm - n_z / 2)
 kdata.data *= torch.exp(2j * torch.pi * kdata.traj.kz * fov_shift / n_z).to(torch.complex64)
 print(
-    f'GRE vertex {vertex_mm:+.1f} mm, recon FOV shifted by {fov_shift:+d} mm: {fov_shift - n_z / 2:+.0f} to {fov_shift + n_z / 2:+.0f} mm'
+    f'GRE vertex {vertex_mm:+.1f} mm, recon FOV shifted by {fov_shift:+d} mm: '
+    f'{fov_shift - n_z / 2:+.0f} to {fov_shift + n_z / 2:+.0f} mm'
 )
 
 print('Creating projection operator...')
 
 shifts = (torch.arange(0, n_z, slice_width) + 2 - n_z // 2).float()  # integer shifts: slab centres between voxels
-# All slabs are reconstructed so signal from the lower head and neck has somewhere to go; only the brain slabs are saved.
+# Reconstruct all slabs to account for lower head and neck signal; save only the brain slabs.
 depth = vertex_mm - (shifts + fov_shift)  # slab centre, mm below the GRE vertex
 first = int(torch.nonzero(depth >= keep_top_mm)[-1])
 save_slabs = slice(first - n_keep + 1, first + 1)
@@ -328,7 +336,8 @@ def create_proj(device: torch.device, input_shape: mrpro.data.SpatialDimension) 
 print('Creating dictionary...')
 
 
-def create_subspace(n_components: int):
+def create_subspace(n_components: int) -> tuple[mrpro.operators.PCACompressionOp, str]:
+    """Build the temporal PCA basis and hash the dictionary used for it."""
     dictionary_bytes = dictionary_path.read_bytes()
     signals = loadmat(BytesIO(dictionary_bytes), variable_names=['I_two'])['I_two']
     if signals.shape[-1] != 500 or not np.isfinite(signals).all() or signals.real.any():
@@ -348,10 +357,10 @@ kdata = kdata.rearrange('(n batchsize) ... -> n batchsize ...', batchsize=batchs
 n_batches = kdata.shape[0]
 # Each GPU owns a contiguous block of frame batches, with its own Fourier and DCF operators.
 owner = [devices[i * len(devices) // n_batches] for i in range(n_batches)]
-fourier_ops = [mrpro.operators.FourierOp.from_kdata(k).to(d) for k, d in zip(kdata, owner)]
+fourier_ops = [mrpro.operators.FourierOp.from_kdata(k).to(d) for k, d in zip(kdata, owner, strict=True)]
 for fourier in fourier_ops:
     fourier._non_uniform_fast_fourier_op.oversampling = 1.25
-dcf_ops = [dcf.as_operator().to(d) for dcf, d in zip(dcf_data.split(0, batchsize), owner)]
+dcf_ops = [dcf.as_operator().to(d) for dcf, d in zip(dcf_data.split(0, batchsize), owner, strict=True)]
 proj_on = {d: create_proj(d, kdata.header.recon_matrix) for d in devices}
 basis = pca._compression_matrix[0]  # (component, frame); subspace coefficients c = B x along frames
 basis_on = {d: basis.to(d) for d in devices}
@@ -359,13 +368,17 @@ print(f'{n_batches} frame batches on {len(devices)} GPU(s)')
 
 
 def frames(i: int) -> slice:
+    """Return the acquired frame indices for one batch."""
     return slice(i * batchsize, (i + 1) * batchsize)
 
 
-def run_parallel(work) -> list:
+Result = TypeVar('Result')
+
+
+def run_parallel(work: Callable[[torch.device, list[int]], Result]) -> list[Result]:
     """Run work(device, batches) for every GPU in its own thread and return the results."""
 
-    def run(device):
+    def run(device: torch.device) -> Result:
         with torch.inference_mode(), torch.cuda.device(device):
             return work(device, [i for i in range(n_batches) if owner[i] == device])
 
@@ -376,11 +389,11 @@ def run_parallel(work) -> list:
 print('Adjoint reconstruction...')
 
 
-def reco(kdata, recon_shape: tuple[int, int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+def reco(kdata: mrpro.data.KData, recon_shape: tuple[int, int, int]) -> tuple[torch.Tensor, torch.Tensor]:
     """Right-hand side A^H y and its subspace coefficients B A^H y."""
     rhs = torch.empty(*kdata.shape[:-3], *recon_shape, dtype=torch.complex64)
 
-    def work(device, batches):
+    def work(device: torch.device, batches: list[int]) -> torch.Tensor:
         coeff = torch.zeros(n_components, *rhs.shape[2:], dtype=torch.complex64, device=device)
         for i in batches:
             (ri,) = proj_on[device](*fourier_ops[i].H(*dcf_ops[i](kdata.data[i].to(device))))
@@ -397,6 +410,7 @@ print('Estimating CSMs')
 
 
 def estimate_csm(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> mrpro.operators.SensitivityOp:
+    """Estimate coil sensitivities from the projected adjoint images."""
     csm = torch.empty(1, *rhs.shape[-4:], dtype=torch.complex64)
     for z in tqdm(range(rhs.shape[-3]), leave=False):
         slice_rhs = rhs[..., z, None, :, :].flatten(0, 1).moveaxis(0, -1).to(pca._compression_matrix.device)
@@ -413,6 +427,7 @@ print('Creating mask...')
 
 
 def create_mask(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> torch.Tensor:
+    """Build the soft penalty outside the head."""
     opening_iters = 1
     dilation_iters = 10
     closing_iters = 7
@@ -459,7 +474,15 @@ class NormalOp:
     Returns A x, B A x and <x, A x>. The output buffer is reused between calls.
     """
 
-    def __init__(self, x_like, csm, lam_csm, lam_perp, tikonov):
+    def __init__(
+        self,
+        x_like: torch.Tensor,
+        csm: mrpro.operators.SensitivityOp,
+        lam_csm: float,
+        lam_perp: float,
+        tikonov: torch.Tensor,
+    ) -> None:
+        """Allocate the output buffer and copy the fixed inputs onto each GPU."""
         self.out = torch.empty_like(x_like)
         self.csm = {d: copy.deepcopy(csm).to(d) for d in devices}
         self.tikonov = {d: tikonov.to(d) for d in devices}
@@ -467,9 +490,10 @@ class NormalOp:
         self.lam_perp = lam_perp
 
     def __call__(self, x: torch.Tensor, coeff: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Apply the normal operator and return its projection and curvature."""
         coeff_on = {d: coeff.to(d) for d in devices}
 
-        def work(device, batches):
+        def work(device: torch.device, batches: list[int]) -> tuple[torch.Tensor, float]:
             proj, csm, basis_d, coeff_in = proj_on[device], self.csm[device], basis_on[device], coeff_on[device]
             coeff_out = torch.zeros_like(coeff_in)
             dot = torch.zeros((), dtype=torch.float64, device=device)
@@ -545,7 +569,8 @@ def cg(
             log[key].append(value)
         print(
             f'CG {iteration + 1}: relative residual {relative_residual:.8g}, alpha {alpha:.6g}, beta {beta:.6g}, '
-            f'{seconds:.0f} s (operator {operator_seconds:.0f} s), peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.0f} GiB, '
+            f'{seconds:.0f} s (operator {operator_seconds:.0f} s), '
+            f'peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.0f} GiB, '
             f'peak GPU {max(torch.cuda.max_memory_allocated(d) for d in devices) / 2**30:.1f} GiB',
             flush=True,
         )
@@ -564,6 +589,7 @@ op = NormalOp(rhs, csm, lambda_csm * sigma_max, lambda_perp * sigma_max, tikonov
 
 
 def write_slices(f: h5py.File, solution: torch.Tensor) -> None:
+    """Write the retained slabs and their physical positions."""
     res_slices = rearrange(solution, 'n batch coil z y x -> z (n batch) coil 1 y x')[save_slabs]
     dset = f.create_dataset(
         'slices',

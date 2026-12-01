@@ -1,3 +1,5 @@
+# The command-line progress is recorded in the reconstruction logs.
+# ruff: noqa: T201
 """Fit all 500 DELICS frames to the supplied Deli-CS quantification dictionary."""
 
 import argparse
