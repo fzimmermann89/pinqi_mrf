@@ -15,7 +15,9 @@ and EMA decay while keeping the same data and split.
 The radial inputs simulate undersampling and noise from full 3D reconstructions.
 Results measure agreement with the fitted references under that simulation.
 
-From the repository root, set these paths to the prepared data and dictionary:
+Submit from a clean checkout that stays on the same revision until the jobs
+finish. The fold submission script confirms the same revision at job start,
+and the launcher records it in the Slurm log. Set the data and dictionary paths:
 
 ```sh
 export DELICS_CACHE=/path/to/prepared-delics
