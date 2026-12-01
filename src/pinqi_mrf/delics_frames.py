@@ -261,7 +261,8 @@ class DelicsFramePreparation:
         self.basis = basis
         # MR2 exposes the frame normal through its Gram operator; reuse its scaled kernel.
         gram = nufft.toeplitz()
-        self.kernel = cast(torch.Tensor, gram._kernel).squeeze()
+        kernel = cast(torch.Tensor, gram._kernel)
+        self.kernel = kernel.reshape(len(basis), *kernel.shape[-2:])
         self.omega = nufft._omega.contiguous()
         self.plans: dict[tuple[str, int, int], Any] = {}
 

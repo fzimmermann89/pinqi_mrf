@@ -236,7 +236,7 @@ class SupervisedModule(BaseModule):
                 batch['reference_m0'].to(self.device)[:, None, None],
                 clip_to_target_range=clipped,
             )
-            self.log_hfen(metric_prefix, result)
+            self.log_scored_slice_metrics(metric_prefix, result)
             self.log_dict(
                 self.parameter_validation_metrics(metric_prefix, result),
                 on_epoch=True,

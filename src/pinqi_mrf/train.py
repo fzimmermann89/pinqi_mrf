@@ -47,6 +47,7 @@ class RelaxationTimeValidationResult:
     baseline_mae: torch.Tensor
     nrmse: torch.Tensor
     baseline_nrmse: torch.Tensor
+    scored_count: int
     hfen: torch.Tensor
     baseline_hfen: torch.Tensor
     hfen_count: int
@@ -135,7 +136,7 @@ class BaseModule(pl.LightningModule):
         lr: float = 3.0e-4,  # noqa: ARG002
         scalar_lr_multiplier: float = 5.0,  # noqa: ARG002
         lr_schedule: Literal['onecycle', 'warmup_constant'] = 'onecycle',  # noqa: ARG002
-        adam_beta1: float = 0.9,  # noqa: ARG002
+        adam_beta1: float | None = None,  # noqa: ARG002
         weight_decay: float = 1e-3,  # noqa: ARG002
         loss_weights: Sequence[float] = (0.2, 0.1, 0.1, 0.8),  # noqa: ARG002
         relaxation_loss: Literal['log_l2', 'log_l1', 'physical_l1', 'hybrid'] = 'log_l2',  # noqa: ARG002
@@ -640,7 +641,7 @@ class BaseModule(pl.LightningModule):
             encoding_matrix=self.matrix_size,
             traj=acquisition.trajectory.to(self.device),
         )
-        coil_rhs = self.build_coil_rhs(kspace, acquisition, subspace_basis, nufft, coilwise=kspace.shape[0] > 1)
+        coil_rhs = self.build_coil_rhs(kspace, acquisition, subspace_basis, nufft, coilwise=True)
         csm_initial = self.estimate_initial_csm(coil_rhs)
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
         rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
@@ -773,6 +774,7 @@ class BaseModule(pl.LightningModule):
             baseline_mae=(baseline_difference.abs().sum(1)[scored] / counts[scored]).mean(),
             nrmse=(difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
             baseline_nrmse=(baseline_difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
+            scored_count=int(scored.sum()),
             hfen=hfen,
             baseline_hfen=baseline_hfen,
             hfen_count=hfen_count,
@@ -844,20 +846,12 @@ class BaseModule(pl.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Return common parameter-validation metrics for one validation loader."""
         return {
-            f'{prefix}/mae_t1': result.t1.mae,
-            f'{prefix}/mae_t1_baseline': result.t1.baseline_mae,
-            f'{prefix}/nrmse_t1': result.t1.nrmse,
-            f'{prefix}/nrmse_t1_baseline': result.t1.baseline_nrmse,
             f'{prefix}/rmse_t1': result.t1.rmse,
             f'{prefix}/rmse_t1_baseline': result.t1.baseline_rmse,
             f'{prefix}/ssim_t1': result.t1.ssim,
             f'{prefix}/ssim_t1_baseline': result.t1.baseline_ssim,
             f'{prefix}/ssim_t1_plotrange': result.t1.ssim_plotrange,
             f'{prefix}/ssim_t1_baseline_plotrange': result.t1.baseline_ssim_plotrange,
-            f'{prefix}/mae_t2': result.t2.mae,
-            f'{prefix}/mae_t2_baseline': result.t2.baseline_mae,
-            f'{prefix}/nrmse_t2': result.t2.nrmse,
-            f'{prefix}/nrmse_t2_baseline': result.t2.baseline_nrmse,
             f'{prefix}/rmse_t2': result.t2.rmse,
             f'{prefix}/rmse_t2_baseline': result.t2.baseline_rmse,
             f'{prefix}/ssim_t2': result.t2.ssim,
@@ -866,16 +860,20 @@ class BaseModule(pl.LightningModule):
             f'{prefix}/ssim_t2_baseline_plotrange': result.t2.baseline_ssim_plotrange,
         }
 
-    def log_hfen(self, prefix: str, result: ParameterValidationResult) -> None:
-        """Average HFEN over scored slices across all validation ranks."""
+    def log_scored_slice_metrics(self, prefix: str, result: ParameterValidationResult) -> None:
+        """Average MAE, NRMSE and HFEN over their scored slices across validation ranks."""
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
-            for suffix, score, count in (
-                ('', scores.hfen, scores.hfen_count),
-                ('_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
+            for metric, suffix, score, count in (
+                ('mae', '', scores.mae, scores.scored_count),
+                ('mae', '_baseline', scores.baseline_mae, scores.scored_count),
+                ('nrmse', '', scores.nrmse, scores.scored_count),
+                ('nrmse', '_baseline', scores.baseline_nrmse, scores.scored_count),
+                ('hfen', '', scores.hfen, scores.hfen_count),
+                ('hfen', '_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
             ):
                 # Lightning reduces the weighted sum and count across ranks.
                 self.log(
-                    f'{prefix}/hfen_{name}{suffix}',
+                    f'{prefix}/{metric}_{name}{suffix}',
                     score if count else score.new_zeros(()),
                     batch_size=count,
                     on_epoch=True,
@@ -1000,7 +998,7 @@ class BaseModule(pl.LightningModule):
             batch['m0'][:, None, None],
         )
         metric_mask = result.metric_mask
-        self.log_hfen(prefix, result)
+        self.log_scored_slice_metrics(prefix, result)
         metrics = self.parameter_validation_metrics(prefix, result)
         self.log(
             f'{prefix}/ssim_t1',
@@ -1081,7 +1079,7 @@ class BaseModule(pl.LightningModule):
             batch['reference_m0'].to(self.device)[:, None, None],
             clip_to_target_range=True,
         )
-        self.log_hfen(prefix, result)
+        self.log_scored_slice_metrics(prefix, result)
         self.log_dict(
             {
                 **self.parameter_validation_metrics(prefix, result),
@@ -1315,7 +1313,7 @@ class BaseModule(pl.LightningModule):
                     'lr': self.hparams.lr * self.hparams.scalar_lr_multiplier,
                 },
             ],
-            betas=(self.hparams.adam_beta1, 0.999),
+            betas=(0.9 if self.hparams.adam_beta1 is None else self.hparams.adam_beta1, 0.999),
         )
         scheduler: torch.optim.lr_scheduler.LRScheduler
         if self.hparams.lr_schedule == 'warmup_constant':
@@ -1333,6 +1331,7 @@ class BaseModule(pl.LightningModule):
                 pct_start=0.1,
                 div_factor=20,
                 final_div_factor=300,
+                cycle_momentum=self.hparams.adam_beta1 is None,
             )
         return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
 
