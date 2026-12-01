@@ -3,6 +3,10 @@
 set -euo pipefail
 : "${DELICS_CACHE:?Set DELICS_CACHE}"
 : "${DELICS_DICTIONARY:?Set DELICS_DICTIONARY}"
+if [[ -n ${WANDB_RUN_ID:-} ]]; then
+    printf 'Unset WANDB_RUN_ID before submitting multiple folds.\n' >&2
+    exit 1
+fi
 experiment=experiments/delics
 PINQI_REVISION=$(git rev-parse HEAD)
 export PINQI_REVISION
