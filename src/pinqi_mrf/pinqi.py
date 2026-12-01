@@ -100,6 +100,8 @@ class PINQI(torch.nn.Module):
             if use_parameter_net and not share_parameter_net
             else torch.nn.ModuleList()
         )
+        self.parameter_net.requires_grad_(use_parameter_net)
+        self.image_net.requires_grad_(use_image_net)
         self.parameter_net = cast(mr2.nn.nets.UNet, torch.compile(self.parameter_net))
         self.image_net = cast(mr2.nn.nets.UNet, torch.compile(self.image_net))
         lambdas_raw = torch.ones(n_iterations, 2 + self.config.n_parameter_priors)
@@ -114,6 +116,7 @@ class PINQI(torch.nn.Module):
         self.use_signal_feedback = use_signal_feedback
         self.parameter_ranges = parameter_ranges
         self.iteration_embedding = torch.nn.Embedding(n_iterations, 128)
+        self.iteration_embedding.requires_grad_(use_parameter_net or use_image_net)
         self.nonlinear_solver = mr2.operators.DifferentiableDictionaryMatchOp(
             self.signalmodel,
             index_of_scaling_parameter=0,
