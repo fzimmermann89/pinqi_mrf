@@ -254,7 +254,10 @@ class BaseModule(pl.LightningModule):
         """Select quarter, central and three-quarter slices from each DELICS subject."""
         self.validation_step_outputs.clear()
         self.validation_image_batches.clear()
-        for loader_id, loader in enumerate(self.trainer.val_dataloaders or []):
+        loaders = self.trainer.val_dataloaders
+        if isinstance(loaders, torch.utils.data.DataLoader):
+            loaders = [loaders]
+        for loader_id, loader in enumerate(loaders or []):
             dataset = loader.dataset
             if isinstance(dataset, DelicsRadialDataset):
                 groups = [
@@ -266,7 +269,7 @@ class BaseModule(pl.LightningModule):
             indices = [
                 group[round((len(group) - 1) * fraction)] for group in groups if group for fraction in (0.25, 0.5, 0.75)
             ]
-            self.validation_image_batches[f'val_{loader_id}'] = {index // loader.batch_size for index in indices}
+            self.validation_image_batches[f'val_{loader_id}'] = {index // (loader.batch_size or 1) for index in indices}
 
     def optimizer_step(
         self,
