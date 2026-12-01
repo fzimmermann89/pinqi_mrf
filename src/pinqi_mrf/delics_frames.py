@@ -140,6 +140,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     frames = group['frames']
                     if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
                         raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
+                    if frames.dtype != np.dtype([('r', '<f2'), ('i', '<f2')]):
+                        raise ValueError(f'Expected packed complex32 frames: {case}, slice {slice_index}.')
 
     def cache_path(self, case: str) -> Path:
         """Return the existing 352-frame cache path for this coil count."""

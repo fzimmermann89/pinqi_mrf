@@ -93,11 +93,14 @@ class SupervisedModule(BaseModule):
         dataset = data.delics_train_dataset
         if not isinstance(dataset, DelicsFrameDataset):
             raise ValueError('DELICS-derived BrainWeb CSMs require the training frame cache.')
+        n_timepoints = self.signalmodel.n_timepoints
+        indices = np.linspace(0, n_timepoints - 1, min(16, n_timepoints)).round().astype(int)
         csms, supports = [], []
         for file_index, (_path, case) in enumerate(dataset.files):
             slices = [z for file, z in dataset.samples if file == file_index]
+            if not slices:
+                continue
             slice_index = slices[len(slices) // 2]
-            indices = np.linspace(0, self.hparams.n_timepoints - 1, 16).round().astype(int)
             with h5py.File(dataset.cache_path(case), 'r') as cached:
                 packed = cached[f'z{slice_index:03d}/frames'][indices]
                 frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
@@ -107,6 +110,8 @@ class SupervisedModule(BaseModule):
             csms.append(csm)
             supports.append(support)
             del frames, packed
+        if not csms:
+            raise ValueError('No valid DELICS training slices are available for BrainWeb calibration.')
         self._brainweb_coils = torch.stack(csms), torch.stack(supports)
 
     def _set_brainweb_csms(self, batch: BatchType, sample_offset: int | None = None) -> None:
@@ -231,6 +236,7 @@ class SupervisedModule(BaseModule):
                 batch['reference_m0'].to(self.device)[:, None, None],
                 clip_to_target_range=clipped,
             )
+            self.log_hfen(metric_prefix, result)
             self.log_dict(
                 self.parameter_validation_metrics(metric_prefix, result),
                 on_epoch=True,
