@@ -80,6 +80,7 @@ def evaluate(
     dataset = DelicsRadialDataset(
         radial, case_ids=[case], slice_trim=(7, 3), delics_noise_std=0.008, include_references=True
     )
+    model._check_cache_dictionaries(dataset.files)
     if [z for _, z in dataset.samples] != list(range(7, 37)):
         raise ValueError(f'{case}: expected the 30 retained evaluation slices.')
     rows = []
