@@ -35,7 +35,7 @@ def ssim_loss(
     mask = mask[:, None, None]
     for prediction, target in zip(predictions, targets, strict=True):
         prediction = prediction.clamp(lower, upper)
-        target = target.clamp(lower, upper)
+        target = torch.where(mask, target.clamp(lower, upper), 0.0)
         data_range = torch.tensor(upper - lower)
         (ssim,) = mr2.operators.functionals.SSIM(target, mask, data_range=data_range)(prediction)
         loss = loss + (1 - ssim)

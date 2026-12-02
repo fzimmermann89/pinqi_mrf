@@ -285,6 +285,19 @@ def test_validation_reports_primary_target_range_and_additional_plotrange_ssim(m
     torch.testing.assert_close(result.ssim_plotrange, expected_plot_range)
     assert not torch.isclose(result.ssim, result.ssim_plotrange)
 
+    # A second slice without valid windows must not change any SSIM score.
+    mixed = module._evaluate_relaxation_time_validation(
+        target.repeat(2, 1, 1, 1, 1),
+        baseline.repeat(2, 1, 1, 1, 1),
+        prediction.repeat(2, 1, 1, 1, 1),
+        torch.cat((mask, torch.zeros_like(mask))),
+        display_range,
+        clip_to_target_range=True,
+    )
+    assert mixed.ssim_count == 1
+    for name in ('ssim', 'baseline_ssim', 'ssim_plotrange', 'baseline_ssim_plotrange'):
+        torch.testing.assert_close(getattr(mixed, name), getattr(result, name))
+
 
 def test_input_normalization_uses_coefficient_norm_percentile() -> None:
     """Coefficient-space input normalization uses the robust voxelwise coefficient norm."""

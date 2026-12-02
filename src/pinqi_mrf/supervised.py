@@ -74,13 +74,27 @@ class SupervisedModule(BaseModule):
         self._frame_preparation: DelicsFramePreparation | None = None
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
 
+    def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
+        """Require tagged caches to match the dictionary used to build the model."""
+        for path, case in files:
+            with h5py.File(path) as cached:
+                expected = cached.attrs.get('dictionary_sha256')
+            if expected is not None and self.reference_dictionary_sha256 != expected:
+                raise ValueError(f'The model dictionary does not match the prepared cache for {case}.')
+
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""
+        data = cast(SupervisedDataModule, self.trainer.datamodule)
+        if data.delics_train_dataset is not None:
+            self._check_cache_dictionaries(data.delics_train_dataset.files)
         super().on_fit_start()
         self._setup_brainweb_coils()
 
     def on_validation_start(self) -> None:
-        """Use the same training-derived CSM pool for standalone validation."""
+        """Verify held-out caches and initialize physics for validation."""
+        data = cast(SupervisedDataModule, self.trainer.datamodule)
+        if data.delics_val_dataset is not None:
+            self._check_cache_dictionaries(data.delics_val_dataset.files)
         super().on_validation_start()
         self._setup_brainweb_coils()
 
@@ -237,13 +251,6 @@ class SupervisedModule(BaseModule):
                 clip_to_target_range=clipped,
             )
             self.log_scored_slice_metrics(metric_prefix, result)
-            self.log_dict(
-                self.parameter_validation_metrics(metric_prefix, result),
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=len(mask),
-                add_dataloader_idx=False,
-            )
             if (
                 not clipped
                 and batch_idx in self.validation_image_batches.get(prefix, set())
