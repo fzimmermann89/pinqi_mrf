@@ -29,11 +29,8 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
                 raise ValueError(f'Incomplete source: {case}')
             if source.attrs['case'] != case or reference.attrs['case'] != case:
                 raise ValueError(f'Subject does not match the source or reference: {case}.')
-            if 'reconstruction_id' in source.attrs:
-                same_reconstruction = source.attrs['reconstruction_id'] == reference.attrs.get('reconstruction_id')
-            else:
-                same_reconstruction = Path(reference.attrs['source']).resolve() == source_path.resolve()
-            if not same_reconstruction:
+            reconstruction_id = source.attrs.get('reconstruction_id')
+            if reconstruction_id is None or reconstruction_id != reference.attrs.get('reconstruction_id'):
                 raise ValueError(f'Reference maps were fitted from a different reconstruction: {case}.')
             if source.attrs['dictionary_sha256'] != reference.attrs['dictionary_sha256']:
                 raise ValueError('Frame/reference dictionaries differ.')
@@ -121,7 +118,9 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
                             target[name][z] = reference[name][z]
                         target['csm_initial'][z] = reference['csm'][z]
                         target['valid'][z] = bool(reference['mask'][z].any())
-                        target['csm_valid'][z] = True
+                        target['csm_valid'][z] = (
+                            bool(reference['csm_valid'][z]) if 'csm_valid' in reference else target['valid'][z]
+                        )
                         if target['valid'][z]:
                             group = cached.create_group(f'z{z:03d}')
                             save_slice(group, frames, compression, target, z)

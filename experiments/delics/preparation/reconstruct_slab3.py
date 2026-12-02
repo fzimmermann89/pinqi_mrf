@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TypeVar
 from uuid import uuid4
 
@@ -88,11 +89,9 @@ n_compressed_coils = args.n_compressed_coils
 n_components = args.n_components
 case = args.case
 out_file = output_path / f'reconstructions_rovir_{case}.h5'
-partial_file = out_file.with_suffix('.h5.partial')
 dictionary_path = args.dictionary
-for path in (out_file, partial_file):
-    if path.exists():
-        raise FileExistsError(path)
+if out_file.exists():
+    raise FileExistsError(out_file)
 n_iterations = args.n_iterations
 lambda_csm = args.lambda_csm
 # 3 mm slabs centred between voxels; the profile is sampled at the voxel offsets +-0.5, +-1.5,
@@ -575,6 +574,9 @@ def cg(
             flush=True,
         )
 
+        if residual_dot_residual_new == 0:
+            break
+
     del residual, conjugate
     true_residual = operator(solution, solution_coeff)[0].sub_(right_hand_side)
     true_relative_residual = squared_norm(true_residual) ** 0.5 / initial_norm
@@ -618,55 +620,56 @@ solve_seconds = time.perf_counter() - start_time
 
 print('Saving results...')
 print(f'Saving to {out_file}')
-with h5py.File(partial_file, 'x') as f:
-    write_slices(f, res)
+with TemporaryDirectory(dir=out_file.parent) as temp:
+    partial_file = Path(temp) / out_file.name
+    with h5py.File(partial_file, 'x') as f:
+        write_slices(f, res)
 
-    f.create_dataset(
-        'coil_compression',
-        data=rovir.matrix.cpu().resolve_conj().numpy(),
-        dtype=np.complex64,
-    )
-    f.attrs['gre_rovir_roi_definition'] = '30 GRE slices ending at the vertex, historical head-centred in-plane box'
-    f.attrs['rovir_reg'] = rovir_reg
-    f.attrs['gre_vertex_mm'] = vertex_mm
-    f.attrs['fov_shift_mm'] = fov_shift
-    f.attrs['slice_profile'] = '0.5 1 1 0.5 per voxel, centres between voxels'
-    f.attrs['case'] = case
-    f.attrs['reconstruction_id'] = uuid4().hex
-    f.attrs['lambda_perp'] = lambda_perp
-    f.attrs['lambda_mask'] = lambda_mask
-    f.attrs['lambda_global'] = lambda_global
-    f.attrs['lambda_csm'] = lambda_csm
-    f.attrs['batchsize'] = batchsize
-    f.attrs['n_compressed_coils'] = n_compressed_coils
-    f.attrs['n_components'] = n_components
-    f.attrs['n_iterations'] = n_iterations
-    f.attrs['slice_width'] = slice_width
-    f.attrs['sigma_max'] = sigma_max
-    #
+        f.create_dataset(
+            'coil_compression',
+            data=rovir.matrix.cpu().resolve_conj().numpy(),
+            dtype=np.complex64,
+        )
+        f.attrs['gre_rovir_roi_definition'] = '30 GRE slices ending at the vertex, historical head-centred in-plane box'
+        f.attrs['rovir_reg'] = rovir_reg
+        f.attrs['gre_vertex_mm'] = vertex_mm
+        f.attrs['fov_shift_mm'] = fov_shift
+        f.attrs['slice_profile'] = '0.5 1 1 0.5 per voxel, centres between voxels'
+        f.attrs['case'] = case
+        f.attrs['reconstruction_id'] = uuid4().hex
+        f.attrs['lambda_perp'] = lambda_perp
+        f.attrs['lambda_mask'] = lambda_mask
+        f.attrs['lambda_global'] = lambda_global
+        f.attrs['lambda_csm'] = lambda_csm
+        f.attrs['batchsize'] = batchsize
+        f.attrs['n_compressed_coils'] = n_compressed_coils
+        f.attrs['n_components'] = n_components
+        f.attrs['n_iterations'] = n_iterations
+        f.attrs['slice_width'] = slice_width
+        f.attrs['sigma_max'] = sigma_max
+        #
 
-    f.attrs['solve_slab_count'] = len(shifts)
-    f.create_dataset('gre_rovir_roi', data=gre_roi.cpu().numpy(), compression='lzf')
-    f.create_dataset('relative_cg_residual', data=cg_log['relative_residual'])
-    for key in ('alpha', 'beta', 'curvature', 'seconds', 'operator_seconds'):
-        f.create_dataset(f'cg_{key}', data=cg_log[key])
-    f.attrs['solve_seconds'] = solve_seconds
-    f.attrs['peak_rss_gib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
-    f.attrs['peak_gpu_gib'] = max(torch.cuda.max_memory_allocated(d) for d in devices) / 2**30
-    f.attrs['n_gpus'] = len(devices)
-    f.attrs['host'] = socket.gethostname()
-    f.attrs['gpu'] = torch.cuda.get_device_name()
-    f.attrs['true_relative_cg_residual'] = true_relative_residual
-    f.attrs['complete'] = True
-    f.attrs['command'] = json.dumps(sys.argv)
-    f.attrs['source_sha256'] = source_sha256
-    f.attrs['torch_version'] = str(torch.__version__)
-    f.attrs['mrpro_commit'] = mrpro_commit
-    f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
-    f.attrs['preceding_trains_in_dictionary'] = 2
-    f.attrs['dictionary_sha256'] = dictionary_sha256
-    f.attrs['trajectory_sha256'] = trajectory_sha256
-    f.attrs['acquired_frames'] = '0:500; no stored frames discarded'
-    f.attrs['acquired_groups'] = '0:48; shared temporal signal across groups'
-out_file.hardlink_to(partial_file)
-partial_file.unlink()
+        f.attrs['solve_slab_count'] = len(shifts)
+        f.create_dataset('gre_rovir_roi', data=gre_roi.cpu().numpy(), compression='lzf')
+        f.create_dataset('relative_cg_residual', data=cg_log['relative_residual'])
+        for key in ('alpha', 'beta', 'curvature', 'seconds', 'operator_seconds'):
+            f.create_dataset(f'cg_{key}', data=cg_log[key])
+        f.attrs['solve_seconds'] = solve_seconds
+        f.attrs['peak_rss_gib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+        f.attrs['peak_gpu_gib'] = max(torch.cuda.max_memory_allocated(d) for d in devices) / 2**30
+        f.attrs['n_gpus'] = len(devices)
+        f.attrs['host'] = socket.gethostname()
+        f.attrs['gpu'] = torch.cuda.get_device_name()
+        f.attrs['true_relative_cg_residual'] = true_relative_residual
+        f.attrs['complete'] = True
+        f.attrs['command'] = json.dumps(sys.argv)
+        f.attrs['source_sha256'] = source_sha256
+        f.attrs['torch_version'] = str(torch.__version__)
+        f.attrs['mrpro_commit'] = mrpro_commit
+        f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
+        f.attrs['preceding_trains_in_dictionary'] = 2
+        f.attrs['dictionary_sha256'] = dictionary_sha256
+        f.attrs['trajectory_sha256'] = trajectory_sha256
+        f.attrs['acquired_frames'] = '0:500; no stored frames discarded'
+        f.attrs['acquired_groups'] = '0:48; shared temporal signal across groups'
+    out_file.hardlink_to(partial_file)

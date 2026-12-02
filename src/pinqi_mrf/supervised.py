@@ -1,5 +1,6 @@
 """Supervised DELICS training from scratch, with optional BrainWeb examples."""
 
+import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -76,6 +77,18 @@ class SupervisedModule(BaseModule):
 
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""
+        data = cast(SupervisedDataModule, self.trainer.datamodule)
+        dictionary = self.hparams.reference_dictionary
+        if dictionary is not None:
+            digest = hashlib.sha256(Path(dictionary).read_bytes()).hexdigest()
+            for dataset in (data.delics_train_dataset, data.delics_val_dataset):
+                if dataset is None:
+                    continue
+                for path, case in dataset.files:
+                    with h5py.File(path) as cached:
+                        expected = cached.attrs.get('dictionary_sha256')
+                    if expected is not None and digest != expected:
+                        raise ValueError(f'The training dictionary differs from the prepared cache for {case}.')
         super().on_fit_start()
         self._setup_brainweb_coils()
 

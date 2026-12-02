@@ -77,8 +77,7 @@ def main() -> None:
             with h5py.File(partial, 'x') as target:
                 target.attrs['source'] = str(args.frames.resolve())
                 target.attrs['case'] = source.attrs['case']
-                if 'reconstruction_id' in source.attrs:
-                    target.attrs['reconstruction_id'] = source.attrs['reconstruction_id']
+                target.attrs['reconstruction_id'] = source.attrs['reconstruction_id']
                 target.attrs['dictionary'] = str(args.dictionary) + ':I_two'
                 target.attrs['dictionary_sha256'] = dictionary_sha256
                 target.attrs['source_sha256'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -89,7 +88,9 @@ def main() -> None:
                 target.attrs['command'] = json.dumps(sys.argv)
                 target.attrs['torch_version'] = str(torch.__version__)
                 target.attrs['mr2_path'] = mr2.__file__
-                target.attrs['m0_normalisation'] = 'per slab: 95th percentile of |M0| in the mask is 1'
+                target.attrs['m0_normalisation'] = (
+                    'per slab: P95 of |M0| is 1 inside the mask, or across the slab if the mask is empty'
+                )
                 target.attrs['relaxation_units'] = 's'
                 target['slab_indices'] = source['slab_indices'][:]
                 shape = (len(slices), *slices.shape[-2:])
@@ -98,6 +99,7 @@ def main() -> None:
                 t2_map = target.create_dataset('reference_t2', shape, dtype='float32')
                 mask_map = target.create_dataset('mask', shape, dtype='bool')
                 residual_map = target.create_dataset('relative_fit_residual', shape, dtype='float32')
+                csm_valid = target.create_dataset('csm_valid', (shape[0],), dtype='bool')
                 csm_map = target.create_dataset('csm', (shape[0], 8, 1, *shape[-2:]), dtype='complex64')
                 compression_map = target.create_dataset(
                     'compression', (shape[0], 8, slices.shape[2]), dtype='complex64'
@@ -117,6 +119,7 @@ def main() -> None:
                     if mask.any() and not valid:
                         raise RuntimeError(f'Inati calibration failed on slab {z}')
                     csm_map[z] = csm
+                    csm_valid[z] = valid
                     weights = torch.as_tensor(csm, device=device).conj()
                     combined = (frames * weights).sum(dim=1).flatten(1)
                     coefficients, index, residuals = fit_signal(fingerprints, norms, matched_filter, combined)
