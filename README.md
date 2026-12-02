@@ -14,7 +14,7 @@ python -m pinqi_mrf.cli finetune -c base.yaml -c configs/ablations/no-signal-fee
 | --- | --- |
 | `no-image-net.yaml` | Remove the learned image regularizer. |
 | `no-parameter-net.yaml` | Fit the parameters without a learned parameter prior. |
-| `no-dictionary-match.yaml` | Predict the parameter maps directly with the parameter network. The signal model still supplies feedback. |
+| `no-dictionary-match.yaml` | Predict the parameter maps directly with the parameter network. Bilinear sampling of the fingerprint dictionary supplies signal feedback. |
 | `no-signal-feedback.yaml` | Send no fitted signal back to later image updates. Training still supervises the intermediate maps. |
 | `untied-parameter-net.yaml` | Give each iteration its own parameter network. The image network remains shared. |
 
