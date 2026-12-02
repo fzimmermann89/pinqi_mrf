@@ -1,5 +1,6 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
+import math
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -37,8 +38,8 @@ def resize_coil_maps(csms: torch.Tensor, support: torch.Tensor, masks: torch.Ten
     """Zoom complex fields to cover BrainWeb tissue, then restore unit coil RSS.
 
     Choose the smallest centred zoom from 1 to 2 covering 99.5% of the brain mask
-    with the original calibration support. Extrapolated unit-norm CSMs alone do
-    not identify where calibration data were available.
+    with the original calibration support. If none reaches 99.5%, use the
+    smallest zoom with the highest coverage.
     """
     height, width = masks.shape[-2:]
     zooms = torch.linspace(1, 2, 41, device=csms.device)
@@ -58,7 +59,7 @@ def resize_coil_maps(csms: torch.Tensor, support: torch.Tensor, masks: torch.Ten
         )
         coverage = (expanded & mask).sum((-2, -1)) / mask.sum().clamp_min(1)
         candidates = (coverage >= 0.995).nonzero()
-        index = int(candidates[0, 0]) if len(candidates) else len(zooms) - 1
+        index = int(candidates[0, 0]) if len(candidates) else int(coverage.argmax())
         n_coils = len(csm)
         channels = torch.view_as_real(csm[:, 0]).permute(0, 3, 1, 2).reshape(1, 2 * n_coils, *csm.shape[-2:])
         channels = functional.grid_sample(channels, grid[index : index + 1], padding_mode='border', align_corners=False)
@@ -108,8 +109,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         noise
             Uniform range for complex k-space noise RMS, after the cached signal scaling.
         """
-        if not 0 <= noise[0] <= noise[1]:
-            raise ValueError('Noise bounds must be non-negative and ordered.')
+        if not 0 <= noise[0] <= noise[1] < math.inf:
+            raise ValueError('Noise bounds must be finite, non-negative and ordered.')
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder

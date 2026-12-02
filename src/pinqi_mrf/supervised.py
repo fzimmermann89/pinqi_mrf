@@ -8,6 +8,7 @@ import h5py
 import mr2
 import numpy as np
 import torch
+from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.combined_loader import CombinedLoader
 
 from pinqi_mrf.data import (
@@ -73,6 +74,16 @@ class SupervisedModule(BaseModule):
         )
         self._frame_preparation: DelicsFramePreparation | None = None
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
+        """Require subject and dictionary provenance when resuming supervised training."""
+        if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
+            data = self.trainer.datamodule
+            if data is None or type(data).__qualname__ not in checkpoint:
+                raise ValueError('A DELICS training resume requires the saved data module subject split.')
+            if self.reference_dictionary_sha256 is not None and 'reference_dictionary_sha256' not in checkpoint:
+                raise ValueError('This older checkpoint has no DELICS dictionary checksum and cannot resume training.')
+        super().on_load_checkpoint(checkpoint)
 
     def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
         """Require tagged caches to match the dictionary used to build the model."""

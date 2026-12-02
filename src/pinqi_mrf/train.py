@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import wandb
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.utilities.rank_zero import rank_zero_warn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from matplotlib.colors import Colormap
 from mr2.operators.NonUniformFastFourierOp import SubspaceNonUniformFastFourierOpGramOp
@@ -222,7 +223,9 @@ class BaseModule(pl.LightningModule):
         self.noise_sampler: WhiteKspaceSubspaceRhsNoiseSampler | None = None
 
     def on_save_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Avoid storing runtime acquisition caches in checkpoints."""
+        """Record dictionary provenance and omit runtime acquisition caches."""
+        if self.reference_dictionary_sha256 is not None:
+            checkpoint['reference_dictionary_sha256'] = self.reference_dictionary_sha256
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):
@@ -230,7 +233,12 @@ class BaseModule(pl.LightningModule):
                     del state_dict[key]
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Discard runtime acquisition caches from older checkpoints before strict loading."""
+        """Check dictionary provenance and discard runtime acquisition caches."""
+        if 'reference_dictionary_sha256' in checkpoint:
+            if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
+                raise ValueError('The checkpoint uses a different DELICS reference dictionary.')
+        elif self.reference_dictionary_sha256 is not None:
+            rank_zero_warn('This older checkpoint has no DELICS dictionary checksum; identity is unverified.')
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):

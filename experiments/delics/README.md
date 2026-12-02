@@ -38,3 +38,7 @@ The launcher stages the fold on node-local storage when it is available. Set
 on the cluster, opt in with `WANDB_MODE=online` and set `PINQI_PROXYCHAINS_DIR`
 to the copied proxy directory if needed. The legacy proxy setup was used with W&B
 0.20.1. Pass any ablation overlay after the base and split to change one model option.
+
+Resume supervised training with the same subject split and reference dictionary.
+Older DELICS checkpoints without a dictionary checksum remain usable for
+inference and evaluation, with a warning, but cannot resume training.

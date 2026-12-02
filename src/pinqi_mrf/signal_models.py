@@ -138,11 +138,16 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
         contents = Path(path).read_bytes()
         self.dictionary_sha256 = hashlib.sha256(contents).hexdigest()
         data = loadmat(BytesIO(contents), variable_names=['T1', 'T2', 'I_two'])
-        if data['I_two'].shape[-1] != 500:
-            raise ValueError('The DELICS reference dictionary must contain 500 frames.')
-        self.register_buffer('t1', torch.from_numpy(data['T1'].ravel().copy()).float() / 1000)
-        self.register_buffer('t2', torch.from_numpy(data['T2'].ravel().copy()).float() / 1000)
-        self.register_buffer('signals', torch.from_numpy(data['I_two'][:, :, 0].copy()).to(torch.complex64))
+        table = data['I_two']
+        t1, t2 = (torch.from_numpy(data[name].ravel().copy()).float() / 1000 for name in ('T1', 'T2'))
+        if table.shape != (len(t1), len(t2), 1, 500):
+            raise ValueError('The DELICS dictionary must have shape (T1, T2, 1, 500).')
+        for name, axis in (('T1', t1), ('T2', t2)):
+            if axis.numel() < 2 or not torch.isfinite(axis).all() or not (axis.diff() > 0).all():
+                raise ValueError(f'The DELICS dictionary {name} axis must be finite and strictly increasing.')
+        self.register_buffer('t1', t1)
+        self.register_buffer('t2', t2)
+        self.register_buffer('signals', torch.from_numpy(table[:, :, 0].copy()).to(torch.complex64))
 
     def forward(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> tuple[torch.Tensor]:
         """Interpolate neighbouring physical entries and apply complex M0."""

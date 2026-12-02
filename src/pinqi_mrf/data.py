@@ -415,6 +415,16 @@ class BrainwebDataset(torch.utils.data.Dataset):
         90th percentile of the absolute centered phase, rather than its maximum.
         Validation uses the same map augmentation with fixed slice seeds.
         """
+        strengths = (
+            spatial_smooth_fraction,
+            *spatial_m0_smooth_range,
+            spatial_noise_fraction,
+            spatial_m0_degree_two_scale,
+            *spatial_m0_radial_range,
+            spatial_phase_max_rad,
+        )
+        if not all(map(math.isfinite, strengths)):
+            raise ValueError('Spatial augmentation strengths and ranges must be finite.')
         if (
             min(spatial_smooth_fraction, *spatial_m0_smooth_range, spatial_noise_fraction) < 0
             or spatial_m0_smooth_range[0] > spatial_m0_smooth_range[1]
