@@ -228,7 +228,7 @@ class BrainWebData(pl.LightningDataModule):
         folder.mkdir(exist_ok=True)
         for subject in subjects:
             source = (self.folder / f'{subject}.h5').resolve(strict=True)
-            target = folder / source.name
+            target = folder / f'{subject}.h5'
             if not target.exists():
                 target.symlink_to(source)
         return SaturationRecoveryDataset(folder, train=split == 'train', step=step)
