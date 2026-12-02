@@ -182,7 +182,7 @@ class SupervisedModule(BaseModule):
         else:
             rhs = self.build_coil_rhs(sample['kspace'], acquisition, basis, nufft, coilwise=False)
             targets = {key: sample[key] for key in ('m0', 't1', 't2', 'mask', 'noise_std')}
-        targets['csm'] = self.estimate_initial_csm(rhs)
+        rhs, targets['csm'] = self.compress_coils(rhs, self.estimate_initial_csm(rhs))
         # Neither the returned batch nor the preparation object keeps source frames.
         batch['delics'] = targets
         batch['delics_rhs'] = rhs
@@ -385,18 +385,20 @@ class SupervisedDataModule(DataModule):
         self.delics_train_dataset: DelicsRadialDataset[Literal[True]] | DelicsFrameDataset | None = None
         self.brainweb_train_dataset: BrainwebDataset | None = None
         self.brainweb_validation: BrainwebDataset | None = None
+        self.brainweb_split: dict[str, tuple[str, ...]] = {}
 
     def state_dict(self) -> dict[str, tuple[str, ...]]:
         """Record the training and validation subjects for checkpoint resume."""
         return {
             'train_case_ids': tuple(sorted(self.train_case_ids)),
             'val_case_ids': tuple(sorted(self.delics_val_case_ids)),
+            **self.brainweb_split,
         }
 
     def load_state_dict(self, state_dict: dict[str, tuple[str, ...]]) -> None:
         """Reject a checkpoint from a different subject split."""
         if state_dict != self.state_dict():
-            raise ValueError('The checkpoint uses a different DELICS subject split.')
+            raise ValueError('The checkpoint uses a different DELICS or BrainWeb subject split.')
 
     def prepare_data(self) -> None:
         """Use existing data; never download or generate validation subjects."""
@@ -443,6 +445,10 @@ class SupervisedDataModule(DataModule):
             val = {p.resolve() for p in self.brainweb_val_folder.glob('s??.h5')}
             if not train or not val or train & val or {p.name for p in train} & {p.name for p in val}:
                 raise ValueError('BrainWeb subjects must be nonempty and disjoint.')
+            self.brainweb_split = {
+                'brainweb_train_case_ids': tuple(sorted(p.name for p in train)),
+                'brainweb_val_case_ids': tuple(sorted(p.name for p in val)),
+            }
             self.brainweb_train_dataset = self.build_brainweb_dataset(
                 orientation=('axial', 'coronal', 'sagittal'), random=True
             )

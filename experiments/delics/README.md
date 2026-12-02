@@ -9,8 +9,9 @@ and three superior slices per case and scores against the fitted 3D reference ma
 
 Each fold holds out one of case000–case009. The fold config saves the latest EMA
 checkpoint without ranking checkpoints on the held-out case. The base config
-uses OneCycle. `warmup-constant.yaml` changes the schedule, peak learning rate,
-and EMA decay while keeping the same data and split.
+uses OneCycle with cycled Adam momentum. `warmup-constant.yaml` changes the schedule,
+peak learning rate and EMA decay, and fixes Adam's first beta at 0.9. The data and
+subject split are the same.
 
 The radial inputs simulate undersampling and noise from full 3D reconstructions.
 Results measure agreement with the fitted references under that simulation.
@@ -39,6 +40,7 @@ on the cluster, opt in with `WANDB_MODE=online` and set `PINQI_PROXYCHAINS_DIR`
 to the copied proxy directory if needed. The legacy proxy setup was used with W&B
 0.20.1. Pass any ablation overlay after the base and split to change one model option.
 
-Resume supervised training with the same subject split and reference dictionary.
+Resume supervised training with the same reference dictionary and subject split,
+including the BrainWeb subjects when mixed training is enabled.
 Older DELICS checkpoints without a dictionary checksum remain usable for
 inference and evaluation, with a warning, but cannot resume training.

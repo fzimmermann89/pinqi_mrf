@@ -658,7 +658,7 @@ class BaseModule(pl.LightningModule):
             traj=acquisition.trajectory.to(self.device),
         )
         coil_rhs = self.build_coil_rhs(kspace, acquisition, subspace_basis, nufft, coilwise=True)
-        csm_initial = self.estimate_initial_csm(coil_rhs)
+        coil_rhs, csm_initial = self.compress_coils(coil_rhs, self.estimate_initial_csm(coil_rhs))
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
         rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
         _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
