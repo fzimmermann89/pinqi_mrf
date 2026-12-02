@@ -430,23 +430,16 @@ class SuperMRFModule(BaseModule):
             reference_m0,
         )
         prefix = f'val_{dataloader_idx}'
-        metrics = self.parameter_validation_metrics(prefix, result)
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
-            self.log(
-                f'{prefix}/hfen_{name}',
-                scores.hfen if scores.hfen_count else scores.hfen.new_zeros(()),
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=scores.hfen_count,
-                add_dataloader_idx=False,
-            )
-        self.log_dict(
-            {key: value for key, value in metrics.items() if 'baseline' not in key},
-            on_epoch=True,
-            sync_dist=True,
-            batch_size=len(mask),
-            add_dataloader_idx=False,
-        )
+            for metric, suffix, value, count in (
+                ('hfen', '', scores.hfen, scores.hfen_count),
+                ('ssim', '', scores.ssim, scores.ssim_count),
+                ('ssim', '_plotrange', scores.ssim_plotrange, scores.ssim_count),
+            ):
+                mass = value.new_tensor(count)
+                key = f'{prefix}/{metric}_{name}{suffix}'
+                totals = torch.stack((torch.where(mass > 0, value, 0) * mass, mass)).detach()
+                self.validation_metric_totals.setdefault(key, torch.zeros_like(totals)).add_(totals)
         if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
             self._store_validation_images(prefix, result, mask, reference_m0, m0, m0)
 

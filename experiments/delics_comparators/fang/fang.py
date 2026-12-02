@@ -307,10 +307,13 @@ class FangModule(pl.LightningModule):
             ('t1', 't2'), self(batch['kspace']).unbind(1), ((0, 2), (0, 0.2)), strict=True
         ):
             result = self.relaxation_metrics(batch[f'reference_{name}'], prediction, mask, display_range)
-            metrics = {f'val/{metric}_{name}': getattr(result, metric) for metric in ('mae', 'ssim')}
-            self.log_dict({k: v for k, v in metrics.items() if torch.isfinite(v)}, batch_size=len(mask))
-            if result.hfen_count:
-                self.log(f'val/hfen_{name}', result.hfen, batch_size=result.hfen_count)
+            for metric, value, count in (
+                ('mae', result.mae, result.scored_count),
+                ('ssim', result.ssim, result.ssim_count),
+                ('hfen', result.hfen, result.hfen_count),
+            ):
+                if count:
+                    self.log(f'val/{metric}_{name}', value, batch_size=count)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use Adam with a constant rate for half of the epochs, then a linear decay towards zero."""
