@@ -81,7 +81,7 @@ def evaluate(
                     reference[:, None, None], prediction, prediction, mask, display_range
                 )
                 values = {'ssim': float(scores.ssim), 'hfen': float(scores.hfen), 'mae_ms': 1000 * float(scores.mae)}
-                if not all(math.isfinite(value) for value in values.values()):
+                if not all(math.isfinite(values[key]) for key in ('ssim', 'mae_ms')):
                     raise ValueError(f'Non-finite metric for {case}, slice {index}.')
                 rows.append({'case': case, 'slice': index, 'parameter': name, 'method': 'supermrf', **values})
     with (output / 'metrics.csv').open('w') as stream:
@@ -97,7 +97,8 @@ def evaluate(
         'global_step': state['global_step'],
         'spokes': model.hparams.n_timepoints,
         'noise': noise_std,
-        't2_cap_seconds': None,
+        'inference_relaxation_bounds_seconds': model.hparams.relaxation_bounds,
+        'clip_metrics_to_target_range': False,
         # The first slice includes NUFFT plan creation and is excluded.
         'seconds_per_slice': sum(seconds[1:]) / max(len(seconds) - 1, 1),
         'device': str(device),

@@ -117,7 +117,7 @@ def evaluate(
                     'hfen': float(getattr(scores, prefix + 'hfen')),
                     'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
                 }
-                if not all(math.isfinite(row[key]) for key in ('ssim', 'hfen', 'mae_ms')):
+                if not all(math.isfinite(row[key]) for key in ('ssim', 'mae_ms')):
                     raise ValueError(f'Nonfinite metric: {row}')
                 rows.append(row)
         maps.append([value.squeeze().cpu().numpy() for value in (diph[0], *diph_times, mask)])

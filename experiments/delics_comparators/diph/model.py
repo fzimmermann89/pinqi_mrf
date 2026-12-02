@@ -223,6 +223,8 @@ class DiphModule(BaseModule):
         basis = temporal_basis(self)
         if data.basis.shape != basis.shape or not torch.allclose(data.basis.to(basis), basis, atol=1e-5):
             raise ValueError('The prepared targets use another temporal basis than this model.')
+        if not np.isfinite(data.scale) or data.scale <= 0:
+            raise ValueError(f'The training coefficient scale must be finite and positive, got {data.scale}.')
         self.scale.fill_(data.scale)
         self._training_diffusion = self.diffusion(self.hparams.diffusion_steps)
 

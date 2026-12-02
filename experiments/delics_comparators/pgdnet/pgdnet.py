@@ -143,7 +143,7 @@ class PGDNet(torch.nn.Module):
         return rho[:, None] * self.decoder(t1, t2), (rho, t1, t2)
 
     def forward(
-        self, kspace: torch.Tensor, acquisition: mr2.operators.LinearOperator
+        self, kspace: torch.Tensor, acquisition: mr2.operators.LinearOperator, *, final_residual: bool = True
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor]]:
         """Reconstruct coefficient images and parameter maps.
 
@@ -153,6 +153,8 @@ class PGDNet(torch.nn.Module):
             Measured k-space data.
         acquisition
             Multicoil, subspace-compressed acquisition operator mapping coefficient images to k-space.
+        final_residual
+            Include the last stage residual when the loss uses it.
 
         Returns
         -------
@@ -163,13 +165,14 @@ class PGDNet(torch.nn.Module):
         images: list[torch.Tensor] = []
         parameters: list[ParameterTuple] = []
         residuals: list[torch.Tensor] = []
-        for step_size in self.step_sizes:
+        for stage, step_size in enumerate(self.step_sizes):
             (gradient,) = acquisition.H(residual)
             image, parameter = self.proximal(image + step_size * gradient)
-            residual = kspace - acquisition(image)[0]
             images.append(image)
             parameters.append(parameter)
-            residuals.append(residual)
+            if final_residual or stage + 1 < len(self.step_sizes):
+                residual = kspace - acquisition(image)[0]
+                residuals.append(residual)
         return images, parameters, residuals
 
 
@@ -386,7 +389,9 @@ class PGDNetModule(SupervisedModule):
         sensitivity = mr2.operators.SensitivityOp(self.estimate_initial_csm(coil_rhs)[:, None])
         magnitude = torch.linalg.vector_norm(sensitivity.H(coil_rhs)[0], dim=1).flatten(start_dim=1)
         scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
-        images, parameters, residuals = self.pgdnet(kspace / scale[:, None], encoding @ sensitivity)
+        images, parameters, residuals = self.pgdnet(
+            kspace / scale[:, None], encoding @ sensitivity, final_residual=self.hparams.data_consistency_weight != 0
+        )
         return images, parameters, residuals, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
 
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
@@ -414,7 +419,11 @@ class PGDNetModule(SupervisedModule):
         """Compute Eq. 5 of the paper: map errors of the last stage and k-space errors of all stages."""
         reference = cast(BatchType, batch['delics'])
         _, parameters, residuals, m0_scale = self(batch['delics_kspace'])
-        data_consistency = sum(torch.view_as_real(residual).square().mean() for residual in residuals)
+        data_consistency = (
+            sum(torch.view_as_real(residual).square().mean() for residual in residuals)
+            if self.hparams.data_consistency_weight
+            else m0_scale.new_zeros(())
+        )
         mask = self._parameter_mask(reference['mask'].bool(), reference['t1'], reference['t2'], reference['m0'])
         if not mask.any():
             return None

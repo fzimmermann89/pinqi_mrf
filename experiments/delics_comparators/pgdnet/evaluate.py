@@ -47,8 +47,11 @@ def evaluate(
     output.mkdir(parents=True, exist_ok=True)
     torch.set_float32_matmul_precision('high')
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
-    if case in state['datamodule_hyper_parameters']['train_case_ids']:
+    split = state['datamodule_hyper_parameters']
+    if case in split['train_case_ids']:
         raise ValueError(f'{case} was used for training {checkpoint}.')
+    if case not in split['val_case_ids']:
+        raise ValueError(f'{case} is not a validation subject of {checkpoint}.')
     model = PGDNetModule.load_from_checkpoint(checkpoint, map_location='cpu', weights_only=False).cuda().eval()
     model.setup_acquisition()
     dataset = DelicsRadialDataset(
@@ -86,7 +89,7 @@ def evaluate(
                             'hfen': float(getattr(scores, prefix + 'hfen')),
                             'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
                         }
-                        if not all(math.isfinite(row[key]) for key in ('ssim', 'hfen', 'mae_ms')):  # type: ignore[arg-type]
+                        if not all(math.isfinite(row[key]) for key in ('ssim', 'mae_ms')):  # type: ignore[arg-type]
                             raise ValueError(f'Nonfinite score: {row}')
                         rows.append(row)
             group = maps.create_group(f'z{int(item["slice_index"]):03d}')

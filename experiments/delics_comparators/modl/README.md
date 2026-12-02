@@ -54,7 +54,8 @@ second mode here.
 2. **Operator scale.** The paper's Cartesian `A` has norm at most one. The radial
    encoding is divided by its largest singular value (20 power iterations at setup, one
    constant for all data) so that `λ = 0.05` and the amplitude of `A^H b` have the
-   published meaning. The solution of each solve is unchanged by this factor.
+   published meaning. In the unnormalized normal equations, the effective weight
+   is `encoding_scale * λ`, where `encoding_scale` is the squared encoding norm.
 3. **Channels.** The paper stacks real and imaginary part of one image as two channels.
    The ten complex coefficient images are one vector-valued image and enter the CNN as
    20 channels; only the first and last convolution change (134,185 trainable values).

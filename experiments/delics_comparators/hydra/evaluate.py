@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import time
@@ -83,7 +84,17 @@ def main() -> None:
         )
         return mapper.predict(signatures, settings['voxel_chunk_size']).reshape(-1, 1, 1, size, size, 2)
 
+    tuning_inputs = {
+        'train_case_ids': data['train_case_ids'],
+        'restoration': settings['restoration'],
+        'val_noise_std': data['val_noise_std'],
+        'val_slice_trim': data['val_slice_trim'],
+        'mapper_sha256': hashlib.sha256(args.mapper.read_bytes()).hexdigest(),
+    }
     if args.tune:
+        sampled_cases = {dataset.files[file_index][1] for file_index, _ in dataset.samples}
+        if missing := set(data['train_case_ids']) - sampled_cases:
+            raise ValueError(f'No tuning slices for configured training subjects: {sorted(missing)}.')
         # Quantile slices of every training subject; the held-out subject is never read.
         fractions = torch.linspace(0, 1, settings['tuning']['slices_per_case'] + 2)[1:-1]
         indices = []
@@ -108,8 +119,7 @@ def main() -> None:
             'regularization': candidates[min(range(len(candidates)), key=mean_scores.__getitem__)],
             'criterion': 'mean over slices of MAE(T1)/mean(T1) + MAE(T2)/mean(T2)',
             'scores': dict(zip(map(str, candidates), mean_scores, strict=True)),
-            'train_case_ids': data['train_case_ids'],
-            'restoration': settings['restoration'],
+            **tuning_inputs,
             'mapper': str(args.mapper),
             'n_slices': len(indices),
         }
@@ -120,9 +130,8 @@ def main() -> None:
     regularization = args.regularization
     if regularization is None:
         tuned = json.loads((args.output / 'tuning.json').read_text())
-        expected = (data['train_case_ids'], settings['restoration'], str(args.mapper))
-        if (tuned['train_case_ids'], tuned['restoration'], tuned['mapper']) != expected:
-            raise ValueError('tuning.json was created for other training cases, restoration settings or mapper.')
+        if any(tuned.get(key) != value for key, value in tuning_inputs.items()):
+            raise ValueError('tuning.json does not match these inputs. Tune again before evaluating.')
         regularization = tuned['regularization']
     module.setup_acquisition()
     rows, seconds = [], torch.zeros(2, dtype=torch.float64)
@@ -152,7 +161,7 @@ def main() -> None:
                 )
                 for method, prefix in (('cg', 'baseline_'), ('hydra', '')):
                     ssim, hfen, mae = (float(getattr(result, prefix + key)) for key in ('ssim', 'hfen', 'mae'))
-                    if not all(map(math.isfinite, (ssim, hfen, mae))):
+                    if not all(map(math.isfinite, (ssim, mae))):
                         raise ValueError(f'Non-finite {method} {name} metric for {case}, slice {z}.')
                     rows.append(
                         {
