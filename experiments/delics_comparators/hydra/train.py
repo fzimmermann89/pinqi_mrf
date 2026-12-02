@@ -85,6 +85,8 @@ def main() -> None:
         head_max_norm=recipe['head_max_norm'],
     )
     imaginary_fraction, reference_correlation = mapper.set_phase_reference(dictionary)
+    if not math.isfinite(reference_correlation) or reference_correlation < 1e-6:
+        raise ValueError(f'The HYDRA phase reference is undefined for some fingerprints ({reference_correlation:g}).')
     diagnostics = {
         'n_fingerprints': len(labels),
         'imaginary_energy_fraction': imaginary_fraction,
@@ -97,6 +99,7 @@ def main() -> None:
     train = torch.utils.data.Subset(dataset, range(n_train))
     validation = torch.utils.data.Subset(dataset, range(n_train, len(labels)))
     run_dir = args.checkpoint_dir / args.run_name
+    run_dir.mkdir(parents=True, exist_ok=False)
     trainer = pl.Trainer(
         accelerator='auto',
         devices=1,

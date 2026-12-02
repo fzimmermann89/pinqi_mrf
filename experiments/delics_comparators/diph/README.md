@@ -91,7 +91,7 @@ up/downsampling, scale-shift normalization and four-head attention at the three 
 - **Lightning in place of the OpenAI training loop**; no micro-batching, MPI or validation loop.
 - **Fold safeguards** without counterpart in the paper: the temporal basis is stored with the targets and compared
   with the model's before training; evaluation refuses training subjects (and, with `--tuning`, held-out ones) and
-  fails on nonfinite metrics.
+  rejects nonfinite MAE or SSIM. An unavailable HFEN is recorded as NaN.
 
 Nothing of PINQI enters the comparator: no Toeplitz kernel, operator-norm scaling, phase normalization, learned
 component or frame augmentation. The inherited `SupervisedModule`/`DelicsFramePreparation` path is not used.

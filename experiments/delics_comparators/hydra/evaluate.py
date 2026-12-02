@@ -53,7 +53,10 @@ def main() -> None:
     # Largest eigenvalue of the per-echo Fourier normal operator by power iteration with explicit
     # transforms. With unit-norm sensitivities it bounds the gradient Lipschitz constant of stage 1.
     with torch.no_grad():
-        vector = torch.randn(1, n_timepoints, 1, 1, size, size, dtype=torch.complex64, device=module.device)
+        generator = torch.Generator(device=module.device).manual_seed(42)
+        vector = torch.randn(
+            1, n_timepoints, 1, 1, size, size, dtype=torch.complex64, device=module.device, generator=generator
+        )
         for _ in range(30):
             (vector,) = nufft.H(*nufft(vector / vector.norm()))
         lipschitz = float(vector.norm())
@@ -120,6 +123,7 @@ def main() -> None:
             'criterion': 'mean over slices of MAE(T1)/mean(T1) + MAE(T2)/mean(T2)',
             'scores': dict(zip(map(str, candidates), mean_scores, strict=True)),
             **tuning_inputs,
+            'lipschitz': lipschitz,
             'mapper': str(args.mapper),
             'n_slices': len(indices),
         }
@@ -132,6 +136,9 @@ def main() -> None:
         tuned = json.loads((args.output / 'tuning.json').read_text())
         if any(tuned.get(key) != value for key, value in tuning_inputs.items()):
             raise ValueError('tuning.json does not match these inputs. Tune again before evaluating.')
+        if not math.isclose(tuned.get('lipschitz', math.nan), lipschitz, rel_tol=1e-5):
+            raise ValueError('The normal-operator norm has changed. Tune again before evaluating.')
+        lipschitz = tuned['lipschitz']
         regularization = tuned['regularization']
     module.setup_acquisition()
     rows, seconds = [], torch.zeros(2, dtype=torch.float64)
@@ -187,6 +194,7 @@ def main() -> None:
         'cases': data['val_case_ids'],
         'mapper': str(args.mapper),
         'regularization': regularization,
+        'lipschitz': lipschitz,
         'restoration': settings['restoration'],
         'spokes': n_timepoints,
         'noise': data['val_noise_std'],

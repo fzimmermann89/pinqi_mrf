@@ -78,7 +78,8 @@ and temporal basis and reloads without the files of steps 1 and 2.
 
 Guards: training refuses to start without a decoder file (unless resumed from a module checkpoint),
 with a decoder or encoder file of another temporal basis or relaxation range, with an encoder file of
-another fold, and with BrainWeb mixing. `evaluate.py` refuses a training subject and nonfinite scores.
+another fold, and with BrainWeb mixing. `evaluate.py` rejects a training subject and nonfinite MAE or SSIM.
+An unavailable HFEN is recorded as NaN.
 
 ## Outputs
 
@@ -151,7 +152,7 @@ leaves open (decoder width, `x⁰ = 0`) and no code or weights were taken from i
 - **Cost of the explicit NUFFT.** One forward NUFFT of 320 frames and 8 coils at 256 × 256 took 2 to
   3 s and one adjoint 1.5 to 2 s on a shared RTX 4080. A training step applies about 21 of them (data
   simulation, six adjoints and five forwards, and their transposes in the backward pass), an inference
-  eleven. The published 500 epochs are about 180000 steps for nine subjects. Unless the H100 is far
+  ten. The published 500 epochs are about 180000 steps for nine subjects. Unless the H100 is far
   faster, this schedule is not affordable for ten folds and `trainer.max_epochs` has to be reduced;
   about 150 epochs equal the paper's number of updates (500 epochs of 105 slices).
 - Checked locally only on synthetic data with a different signal model and, because the GPU was shared,

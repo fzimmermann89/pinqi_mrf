@@ -140,11 +140,15 @@ the checkpoint rule and differs in loss, batch size and learning rate:
    maximizes the real part of the simulated dictionary; each signature is then rotated so that its
    inner product with the mean real dictionary signal is real and positive. Training and inference
    share `HydraMapper.normalize`. `train.py` prints the energy fraction lost in the imaginary part
-   and the smallest correlation of a dictionary entry with the reference.
+   and the smallest correlation of a dictionary entry with the reference. Training stops if
+   this correlation is non-finite or below 10⁻⁶, where the phase reference is ill-defined.
 5. **Training fingerprints.** Bilinear interpolation of the released two-train DELICS dictionary
    (`ReleasedDelics`, first 320 echoes) on a 10 ms grid for T1 in 20–5000 ms and T2 in 10–4000 ms
    within the table range, plus the same grid shifted by 5 ms, omitting T2 > T1. The original grids
    start at 1 ms and 5 ms and are simulated by EPG for a 1000-frame FISP train.
+   As in the released training script, the validation set is the last fraction of the
+   concatenated grids. It is skewed toward long T1 and is used only to select the mapper
+   checkpoint. Use a new run name for each mapper training run.
 6. **Background.** The script zeroes signatures below an absolute energy threshold. All voxels are
    mapped here and the existing metric mask selects tissue.
 7. **One mapper for all folds.** It sees no subject data. Only λ is fold-specific.

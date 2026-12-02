@@ -236,7 +236,10 @@ class MoDLModule(pl.LightningModule):
             traj=create_radial_trajectory(self.hparams.n_timepoints, n_readout).trajectory.to(self.device),
         )
         self.operators = {'encoding': mixing @ fourier, 'frame_fourier': frame_fourier}
-        start = torch.randn(1, self.basis.shape[1], 1, 1, size, size, dtype=torch.complex64, device=self.device)
+        generator = torch.Generator(device=self.device).manual_seed(42)
+        start = torch.randn(
+            1, self.basis.shape[1], 1, 1, size, size, dtype=torch.complex64, device=self.device, generator=generator
+        )
         normal = self.operators['encoding'].H @ self.operators['encoding']
         self.encoding_scale = normal.operator_norm(start, dim=None).amax().real
 

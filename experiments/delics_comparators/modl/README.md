@@ -122,8 +122,8 @@ checkpoint with other training cases; resuming with `--ckpt_path` does not rerea
 Inference: `MoDLModule.reconstruct(kspace)` → coefficient images →
 `BaselineReconstruction(...).dictionary_match`, constructed as for the CG row.
 
-`evaluate.py` rejects a case listed among the checkpoint's training cases and any
-nonfinite score. It builds an untrained canonical `SupervisedModule` only for the CG
+`evaluate.py` rejects a case listed among the checkpoint's training cases and nonfinite
+MAE or SSIM. An unavailable HFEN is recorded as NaN. It builds an untrained canonical `SupervisedModule` only for the CG
 reference (ten Toeplitz CG iterations and matching from the same noisy k-space) and for
 the shared mask and metric functions. That module is set up before the loop and takes
 no part in the MoDL reconstruction or its timing.

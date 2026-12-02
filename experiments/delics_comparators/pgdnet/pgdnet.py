@@ -363,7 +363,7 @@ class PGDNetModule(SupervisedModule):
         return kspace, targets
 
     def forward(  # type: ignore[override]
-        self, kspace: torch.Tensor
+        self, kspace: torch.Tensor, *, final_residual: bool = True
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor], torch.Tensor]:
         """Apply PGD-Net to radial k-space.
 
@@ -374,6 +374,8 @@ class PGDNetModule(SupervisedModule):
         ----------
         kspace
             K-space data with shape `(batch, time, coil, 1, 1, readout)`.
+        final_residual
+            Compute the last stage residual if the data consistency loss uses it.
 
         Returns
         -------
@@ -390,13 +392,15 @@ class PGDNetModule(SupervisedModule):
         magnitude = torch.linalg.vector_norm(sensitivity.H(coil_rhs)[0], dim=1).flatten(start_dim=1)
         scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
         images, parameters, residuals = self.pgdnet(
-            kspace / scale[:, None], encoding @ sensitivity, final_residual=self.hparams.data_consistency_weight != 0
+            kspace / scale[:, None],
+            encoding @ sensitivity,
+            final_residual=final_residual and self.hparams.data_consistency_weight != 0,
         )
         return images, parameters, residuals, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
 
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
         """Return M0 and normalized log-time T1 and T2 of PGD-Net, clamped to the relaxation bounds."""
-        _, parameters, _, m0_scale = self(kspace)
+        _, parameters, _, m0_scale = self(kspace, final_residual=False)
         rho, t1, t2 = parameters[-1]
         return (rho * m0_scale, *self.parameter_transform.physical_to_normalized(t1, t2))
 
