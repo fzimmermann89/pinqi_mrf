@@ -1,6 +1,7 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -9,6 +10,7 @@ import mr2
 import numpy as np
 import torch
 import torch.nn.functional as functional
+from packaging.version import Version
 from scipy import ndimage
 
 from pinqi_mrf.data import DelicsRadialDataset
@@ -142,6 +144,9 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     frames = group['frames']
                     if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
                         raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
+                    for name in ('m0', 't1', 't2', 'mask'):
+                        if name not in group or group[name].shape != frames.shape[-2:]:
+                            raise ValueError(f'Invalid {name} dimensions: {case}, slice {slice_index}.')
                     if frames.dtype != np.dtype([('r', '<f2'), ('i', '<f2')]):
                         raise ValueError(f'Expected packed complex32 frames: {case}, slice {slice_index}.')
 
@@ -257,6 +262,9 @@ class DelicsFramePreparation:
         """Prepare the fixed trajectory and frame-normal kernels on the training device."""
         if basis.ndim != 2 or basis.device.type != 'cuda':
             raise ValueError('Full-frame preparation requires a two-dimensional CUDA subspace basis.')
+        # Older plans retain every setpts input until destruction.
+        if Version(version('cufinufft')) < Version('2.5.1'):
+            raise RuntimeError('DELICS frame preparation requires cuFINUFFT 2.5.1 or later.')
         self.nufft = nufft
         self.basis = basis
         # MR2 exposes the frame normal through its Gram operator; reuse its scaled kernel.
