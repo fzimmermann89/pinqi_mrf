@@ -48,6 +48,7 @@ class RelaxationTimeValidationResult:
     nrmse: torch.Tensor
     baseline_nrmse: torch.Tensor
     scored_count: int
+    voxel_count: torch.Tensor
     hfen: torch.Tensor
     baseline_hfen: torch.Tensor
     hfen_count: int
@@ -208,6 +209,7 @@ class BaseModule(pl.LightningModule):
             parameter_ranges=parameter_ranges,
             nonlinear_solver_batch_size=nonlinear_solver_batch_size,
         )
+        self.validation_metric_totals: dict[str, torch.Tensor] = {}
         self.validation_step_outputs: dict[str, list[ValidationFigureData]] = {}
         self.validation_image_batches: dict[str, set[int]] = {}
         self.subspace_gram: SubspaceNonUniformFastFourierOpGramOp | None = None
@@ -255,6 +257,7 @@ class BaseModule(pl.LightningModule):
 
     def on_validation_epoch_start(self) -> None:
         """Select quarter, central and three-quarter slices from each DELICS subject."""
+        self.validation_metric_totals.clear()
         self.validation_step_outputs.clear()
         self.validation_image_batches.clear()
         loaders = self.trainer.val_dataloaders
@@ -667,7 +670,18 @@ class BaseModule(pl.LightningModule):
         )
 
     def on_validation_epoch_end(self) -> None:
-        """Log validation images."""
+        """Log scored metrics and validation images."""
+        for key, totals in self.validation_metric_totals.items():
+            total, count = self.trainer.strategy.reduce(totals, reduce_op='sum')
+            if count > 0:
+                value = total / count
+                self.log(
+                    key,
+                    value.sqrt() if '/rmse_' in key else value,
+                    add_dataloader_idx=False,
+                )
+        self.validation_metric_totals.clear()
+
         if not self.trainer.is_global_zero or not self.validation_step_outputs:
             return
         for loader_id, batches in self.validation_step_outputs.items():
@@ -775,6 +789,7 @@ class BaseModule(pl.LightningModule):
             nrmse=(difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
             baseline_nrmse=(baseline_difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
             scored_count=int(scored.sum()),
+            voxel_count=counts.sum(),
             hfen=hfen,
             baseline_hfen=baseline_hfen,
             hfen_count=hfen_count,
@@ -846,14 +861,10 @@ class BaseModule(pl.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Return common parameter-validation metrics for one validation loader."""
         return {
-            f'{prefix}/rmse_t1': result.t1.rmse,
-            f'{prefix}/rmse_t1_baseline': result.t1.baseline_rmse,
             f'{prefix}/ssim_t1': result.t1.ssim,
             f'{prefix}/ssim_t1_baseline': result.t1.baseline_ssim,
             f'{prefix}/ssim_t1_plotrange': result.t1.ssim_plotrange,
             f'{prefix}/ssim_t1_baseline_plotrange': result.t1.baseline_ssim_plotrange,
-            f'{prefix}/rmse_t2': result.t2.rmse,
-            f'{prefix}/rmse_t2_baseline': result.t2.baseline_rmse,
             f'{prefix}/ssim_t2': result.t2.ssim,
             f'{prefix}/ssim_t2_baseline': result.t2.baseline_ssim,
             f'{prefix}/ssim_t2_plotrange': result.t2.ssim_plotrange,
@@ -861,15 +872,13 @@ class BaseModule(pl.LightningModule):
         }
 
     def log_scored_slice_metrics(self, prefix: str, result: ParameterValidationResult) -> None:
-        """Average MAE, NRMSE and HFEN over their scored slices across validation ranks."""
+        """Aggregate errors using only the voxels or slices scored by each metric."""
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
             for metric, suffix, score, count in (
                 ('mae', '', scores.mae, scores.scored_count),
                 ('mae', '_baseline', scores.baseline_mae, scores.scored_count),
                 ('nrmse', '', scores.nrmse, scores.scored_count),
                 ('nrmse', '_baseline', scores.baseline_nrmse, scores.scored_count),
-                ('hfen', '', scores.hfen, scores.hfen_count),
-                ('hfen', '_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
             ):
                 # Lightning reduces the weighted sum and count across ranks.
                 self.log(
@@ -880,6 +889,16 @@ class BaseModule(pl.LightningModule):
                     sync_dist=True,
                     add_dataloader_idx=False,
                 )
+            for metric, suffix, score, count in (
+                ('rmse', '', scores.rmse.square(), scores.voxel_count),
+                ('rmse', '_baseline', scores.baseline_rmse.square(), scores.voxel_count),
+                ('hfen', '', scores.hfen, scores.hfen_count),
+                ('hfen', '_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
+            ):
+                count = torch.as_tensor(count, device=score.device)
+                key = f'{prefix}/{metric}_{name}{suffix}'
+                totals = torch.stack((torch.where(count > 0, score, 0) * count, count)).detach()
+                self.validation_metric_totals.setdefault(key, torch.zeros_like(totals)).add_(totals)
 
     @staticmethod
     def _hfen(prediction: torch.Tensor, reference: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, int]:

@@ -8,11 +8,6 @@ from typing import cast
 import einops
 import mr2
 import torch
-import torch._functorch.config
-
-# Recompute activations within compiled U-Nets to reduce saved-tensor memory.
-if hasattr(torch._functorch.config, 'activation_memory_budget'):
-    torch._functorch.config.activation_memory_budget = 0.7
 
 ParameterTuple = tuple[torch.Tensor, ...]
 
