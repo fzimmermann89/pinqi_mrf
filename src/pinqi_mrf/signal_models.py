@@ -138,6 +138,8 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
         contents = path.read_bytes()
         self.dictionary_sha256 = hashlib.sha256(contents).hexdigest()
         data = loadmat(BytesIO(contents), variable_names=['T1', 'T2', 'I_two'])
+        if data['I_two'].shape[-1] != 500:
+            raise ValueError('The DELICS reference dictionary must contain 500 frames.')
         self.register_buffer('t1', torch.from_numpy(data['T1'].ravel().copy()).float() / 1000)
         self.register_buffer('t2', torch.from_numpy(data['T2'].ravel().copy()).float() / 1000)
         self.register_buffer('signals', torch.from_numpy(data['I_two'][:, :, 0].copy()).to(torch.complex64))

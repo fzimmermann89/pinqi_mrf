@@ -1,7 +1,7 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -263,7 +263,11 @@ class DelicsFramePreparation:
         if basis.ndim != 2 or basis.device.type != 'cuda':
             raise ValueError('Full-frame preparation requires a two-dimensional CUDA subspace basis.')
         # Older plans retain every setpts input until destruction.
-        if Version(version('cufinufft')) < Version('2.5.1'):
+        try:
+            installed = Version(version('cufinufft'))
+        except PackageNotFoundError as error:
+            raise RuntimeError("Install the DELICS extra with pip install '.[delics]'.") from error
+        if installed < Version('2.5.1'):
             raise RuntimeError('DELICS frame preparation requires cuFINUFFT 2.5.1 or later.')
         self.nufft = nufft
         self.basis = basis
@@ -339,7 +343,7 @@ class DelicsFramePreparation:
     @torch.no_grad()
     def __call__(self, batch: DelicsFrameBatch) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Consume frames and return augmented targets plus the compressed subspace RHS."""
-        frames = batch.pop('frames').to(torch.complex64)
+        frames = batch.pop('frames')
         batch_size, n_timepoints, n_coils, height, width = frames.shape
         if n_timepoints != len(self.basis) or frames.device != self.basis.device:
             raise ValueError('Frame prefix and device must match the signal-model basis.')
@@ -381,7 +385,7 @@ class DelicsFramePreparation:
                 (end - start, batch_size, n_coils, height, width), device=frames.device, dtype=torch.complex64
             )
             for index, transform in enumerate(transforms):
-                images[:, index] = _warp(frames[index, start:end], transform) * multipliers[index]
+                images[:, index] = _warp(frames[index, start:end].to(torch.complex64), transform) * multipliers[index]
             images = images.reshape(end - start, batch_size * n_coils, height, width)
             spectrum = torch.fft.fftn(images, s=self.kernel.shape[-2:], dim=(-2, -1))
             spectrum.mul_(self.kernel[start:end, None])

@@ -251,13 +251,6 @@ class SupervisedModule(BaseModule):
                 clip_to_target_range=clipped,
             )
             self.log_scored_slice_metrics(metric_prefix, result)
-            self.log_dict(
-                self.parameter_validation_metrics(metric_prefix, result),
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=len(mask),
-                add_dataloader_idx=False,
-            )
             if (
                 not clipped
                 and batch_idx in self.validation_image_batches.get(prefix, set())
