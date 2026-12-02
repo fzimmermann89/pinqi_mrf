@@ -289,6 +289,27 @@ class PINQI(torch.nn.Module):
         )
         return (m0, *quantitative)
 
+    def _signal_from_parameters(self, parameters: ParameterTuple) -> torch.Tensor:
+        """Synthesize feedback by bilinear sampling of the 2D fingerprint table."""
+        if len(self.parameter_ranges) != 2:
+            return self.signalmodel(*parameters)[0].swapaxes(0, 1)
+        m0, t1, t2 = parameters
+        (t1_min, t1_max, n_t1), (t2_min, t2_max, n_t2) = self.parameter_ranges
+        # grid_sample coordinates run along the last table axis first (T2, then T1).
+        grid = torch.stack(
+            (2 * (t2 - t2_min) / (t2_max - t2_min) - 1, 2 * (t1 - t1_min) / (t1_max - t1_min) - 1),
+            dim=-1,
+        ).reshape(1, -1, 1, 2)
+        dictionary = self.nonlinear_solver
+        table = (dictionary.y * dictionary.norm_y).to(m0).reshape(-1, n_t1, n_t2)
+        channels = einops.rearrange(torch.view_as_real(table), 'coeff t1 t2 ri -> 1 (coeff ri) t1 t2')
+        sampled = torch.nn.functional.grid_sample(
+            channels, grid.to(channels), mode='bilinear', padding_mode='border', align_corners=True
+        )
+        sampled = einops.rearrange(sampled, '1 (coeff ri) voxels 1 -> coeff voxels ri', ri=2)
+        fingerprint = torch.view_as_complex(sampled.contiguous()).reshape(-1, *m0.shape)
+        return (fingerprint * m0).swapaxes(0, 1)
+
     def get_image_reg(self, image: torch.Tensor, iteration: int) -> torch.Tensor:
         """Predict image-space prior from the current image estimate."""
         batch = image.shape[0]
@@ -405,8 +426,8 @@ class PINQI(torch.nn.Module):
                     if parameter_reg is None:
                         raise RuntimeError('Direct parameter prediction requires use_parameter_net=True.')
                     parameter = self.project_parameters(parameter_reg)
-                    (signal,) = self.signalmodel(*parameter)
-                    signal = signal.swapaxes(0, 1)
+                    if self.use_signal_feedback and iteration + 1 < len(self.lambdas_raw):
+                        signal = self._signal_from_parameters(parameter)
                 if phase is not None:
                     parameter = (parameter[0] * phase.conj(), *parameter[1:])
                 parameters.append(parameter)
