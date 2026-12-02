@@ -17,6 +17,7 @@ os.environ['NCCL_P2P_DISABLE'] = '1'
 import lightning.pytorch as pl
 import matplotlib
 import torch
+import torch._functorch.config
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.cli import LightningArgumentParser, LightningCLI, SaveConfigCallback
 from lightning.pytorch.loggers import WandbLogger
@@ -97,6 +98,7 @@ class PinqiLightningCLI(LightningCLI):
             default=Path('checkpoints'),
             help='Base checkpoint directory.',
         )
+        parser.add_argument('--activation_memory_budget', type=float, default=None)
         parser.add_argument('--run_name', type=str, default=None, help='Optional W&B run name.')
         parser.add_argument(
             '--checkpoint_name',
@@ -111,6 +113,12 @@ class PinqiLightningCLI(LightningCLI):
             return
 
         config = getattr(self.config, self.subcommand)
+        budget = config.activation_memory_budget
+        if budget is not None:
+            if not 0 <= budget <= 1:
+                raise ValueError('activation_memory_budget must be between zero and one.')
+            if hasattr(torch._functorch.config, 'activation_memory_budget'):
+                torch._functorch.config.activation_memory_budget = budget
         run_id = datetime.now(UTC).strftime('%Y%m%d-%H%M%S')
         if self.subcommand == 'supervised':
             run_id = f'{run_id}-{uuid4().hex[:8]}'
