@@ -36,6 +36,12 @@ class Experiment(pl.LightningModule):
         else:
             self.model = MoDL(fitter)
 
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Reject a checkpoint trained with a different objective or fitter."""
+        method = checkpoint.get('hyper_parameters', {}).get('method')
+        if method != self.method:
+            raise ValueError(f'Checkpoint method {method!r} does not match the requested method {self.method!r}.')
+
     def parameter_loss(self, m0: torch.Tensor, t1: torch.Tensor, sample: Sample) -> torch.Tensor:
         """T1 L1 and complex M0 squared error, with downweighted non-brain head tissue."""
         head = sample['mask']
