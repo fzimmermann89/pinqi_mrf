@@ -1,6 +1,5 @@
 """Supervised DELICS training from scratch, with optional BrainWeb examples."""
 
-import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -75,25 +74,27 @@ class SupervisedModule(BaseModule):
         self._frame_preparation: DelicsFramePreparation | None = None
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
 
+    def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
+        """Require tagged caches to match the dictionary used to build the model."""
+        for path, case in files:
+            with h5py.File(path) as cached:
+                expected = cached.attrs.get('dictionary_sha256')
+            if expected is not None and self.reference_dictionary_sha256 != expected:
+                raise ValueError(f'The model dictionary does not match the prepared cache for {case}.')
+
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""
         data = cast(SupervisedDataModule, self.trainer.datamodule)
-        dictionary = self.hparams.reference_dictionary
-        if dictionary is not None:
-            digest = hashlib.sha256(Path(dictionary).read_bytes()).hexdigest()
-            for dataset in (data.delics_train_dataset, data.delics_val_dataset):
-                if dataset is None:
-                    continue
-                for path, case in dataset.files:
-                    with h5py.File(path) as cached:
-                        expected = cached.attrs.get('dictionary_sha256')
-                    if expected is not None and digest != expected:
-                        raise ValueError(f'The training dictionary differs from the prepared cache for {case}.')
+        if data.delics_train_dataset is not None:
+            self._check_cache_dictionaries(data.delics_train_dataset.files)
         super().on_fit_start()
         self._setup_brainweb_coils()
 
     def on_validation_start(self) -> None:
-        """Use the same training-derived CSM pool for standalone validation."""
+        """Verify held-out caches and initialize physics for validation."""
+        data = cast(SupervisedDataModule, self.trainer.datamodule)
+        if data.delics_val_dataset is not None:
+            self._check_cache_dictionaries(data.delics_val_dataset.files)
         super().on_validation_start()
         self._setup_brainweb_coils()
 

@@ -156,6 +156,9 @@ class BaseModule(pl.LightningModule):
         self.save_hyperparameters(ignore=['signalmodel'])
         if reference_dictionary is not None:
             signalmodel = ReleasedDelics(reference_dictionary)
+        self.reference_dictionary_sha256 = (
+            signalmodel.dictionary_sha256 if isinstance(signalmodel, ReleasedDelics) else None
+        )
         self.parameter_transform = LogRelaxationTransform(bounds=relaxation_bounds)
         self.signalmodel = SubspaceLookup(
             signalmodel=signalmodel or mr2.operators.models.NeuroMRF(),

@@ -25,12 +25,15 @@ def main() -> None:
         raise FileExistsError(args.output)
     source_bytes = args.source.read_bytes()
     source = loadmat(BytesIO(source_bytes))
+    if source['FA'].size != 500 or source['OR'].size != 1 or np.any(source['OR']):
+        raise ValueError('Expected a 500-position dictionary with one zero off-resonance entry')
+    shape = (source['T1'].size, source['T2'].size, 1, 500)
+    if source['I_a'].shape != shape or source['I_b'].shape != shape:
+        raise ValueError(f'Expected both control tables to have shape {shape}')
     device = torch.device('cuda')
     fa = torch.as_tensor(np.deg2rad(source['FA'].ravel()), device=device)
     phase = torch.as_tensor(np.deg2rad(source['FA_i'].ravel().astype(np.float64)), device=device)
     tr, te = (torch.as_tensor(source[key].ravel() / 1000, device=device) for key in ('TR', 'TE'))
-    if fa.numel() != 500 or np.any(source['OR']):
-        raise ValueError('Expected a 500-position dictionary without off-resonance')
     inversion = InversionBlock(torch.tensor(0.015, dtype=tr.dtype, device=device))
     fisp = FispBlock(fa, phase, te, tr)
     t1, t2 = (torch.as_tensor(source[key].ravel() / 1000, device=device) for key in ('T1', 'T2'))

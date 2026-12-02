@@ -1,5 +1,7 @@
 """Signal models for PINQI-MRF development."""
 
+import hashlib
+from io import BytesIO
 from pathlib import Path
 
 import einops
@@ -133,7 +135,9 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
     def __init__(self, path: Path) -> None:
         """Load the reference dictionary without changing its sequence history."""
         super().__init__()
-        data = loadmat(path, variable_names=['T1', 'T2', 'I_two'])
+        contents = path.read_bytes()
+        self.dictionary_sha256 = hashlib.sha256(contents).hexdigest()
+        data = loadmat(BytesIO(contents), variable_names=['T1', 'T2', 'I_two'])
         self.register_buffer('t1', torch.from_numpy(data['T1'].ravel().copy()).float() / 1000)
         self.register_buffer('t2', torch.from_numpy(data['T2'].ravel().copy()).float() / 1000)
         self.register_buffer('signals', torch.from_numpy(data['I_two'][:, :, 0].copy()).to(torch.complex64))

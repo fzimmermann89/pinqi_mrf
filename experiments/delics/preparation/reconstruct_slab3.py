@@ -55,6 +55,8 @@ parser.add_argument('--n_iterations', type=int, default=15)
 
 
 args = parser.parse_args()
+if args.batchsize <= 0 or 500 % args.batchsize:
+    parser.error('--batchsize must be a positive divisor of 500')
 if args.n_iterations < 1:
     parser.error('--n_iterations must be positive')
 if args.n_compressed_coils < 8:
