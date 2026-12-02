@@ -27,7 +27,7 @@ from scipy import ndimage
 from pinqi_mrf.acquisition import AcquisitionData, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
 from pinqi_mrf.data import BatchType, DelicsRadialDataset, DelicsRadialReferenceBatch, ValidationLoaderType
-from pinqi_mrf.losses import ssim_loss
+from pinqi_mrf.losses import has_ssim_window, ssim_loss
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -288,7 +288,13 @@ class BaseModule(pl.LightningModule):
             indices = [
                 group[round((len(group) - 1) * fraction)] for group in groups if group for fraction in (0.25, 0.5, 0.75)
             ]
-            self.validation_image_batches[f'val_{loader_id}'] = {index // (loader.batch_size or 1) for index in indices}
+            limit = (
+                self.trainer.num_sanity_val_batches if self.trainer.sanity_checking else self.trainer.num_val_batches
+            )[loader_id]
+            batches = {index // (loader.batch_size or 1) for index in indices}
+            self.validation_image_batches[f'val_{loader_id}'] = {idx for idx in batches if idx < limit} or (
+                {0} if batches and limit > 0 else set()
+            )
 
     def optimizer_step(
         self,
@@ -768,10 +774,7 @@ class BaseModule(pl.LightningModule):
         baseline_masked = metric_baseline_map[metric_mask]
         prediction_masked = metric_prediction_map[metric_mask]
         metric_mask_ssim = metric_mask[:, None]
-        window = tuple(1 if size == 1 else 7 for size in metric_mask_ssim.shape[-3:])
-        valid_ssim = (
-            (torch.nn.functional.avg_pool3d(metric_mask_ssim[:, None].float(), window, stride=1) == 1).flatten(1).any(1)
-        )
+        valid_ssim = has_ssim_window(metric_mask_ssim)
         target_plot_range = torch.where(metric_mask_ssim, target_map.clamp(*display_range)[:, None], 0.0)
         baseline_plot_range = torch.where(metric_mask_ssim, metric_baseline_map.clamp(*display_range)[:, None], 0.0)
         prediction_plot_range = torch.where(metric_mask_ssim, metric_prediction_map.clamp(*display_range)[:, None], 0.0)

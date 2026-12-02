@@ -147,7 +147,10 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
                 raise ValueError(f'The DELICS dictionary {name} axis must be finite and strictly increasing.')
         self.register_buffer('t1', t1)
         self.register_buffer('t2', t2)
-        self.register_buffer('signals', torch.from_numpy(table[:, :, 0].copy()).to(torch.complex64))
+        signals = torch.from_numpy(table[:, :, 0].copy()).to(torch.complex64)
+        if not torch.isfinite(signals).all():
+            raise ValueError('The DELICS dictionary contains nonfinite fingerprints.')
+        self.register_buffer('signals', signals)
 
     def forward(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> tuple[torch.Tensor]:
         """Interpolate neighbouring physical entries and apply complex M0."""

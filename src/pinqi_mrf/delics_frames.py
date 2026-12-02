@@ -143,9 +143,18 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     frames = group['frames']
                     if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
                         raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
-                    for name in ('m0', 't1', 't2', 'mask'):
+                    for name, dtype in (
+                        ('m0', np.complex64),
+                        ('t1', np.float32),
+                        ('t2', np.float32),
+                        ('mask', np.bool_),
+                    ):
                         if name not in group or group[name].shape != frames.shape[-2:]:
                             raise ValueError(f'Invalid {name} dimensions: {case}, slice {slice_index}.')
+                        if group[name].dtype != np.dtype(dtype):
+                            raise ValueError(
+                                f'Invalid {name} dtype: {case}, slice {slice_index}; expected {np.dtype(dtype)}.'
+                            )
                     if frames.dtype != np.dtype([('r', '<f2'), ('i', '<f2')]):
                         raise ValueError(f'Expected packed complex32 frames: {case}, slice {slice_index}.')
 
@@ -358,11 +367,13 @@ class DelicsFramePreparation:
         }
         multipliers = []
         for index, transform in enumerate(transforms):
-            maps = torch.stack(
-                (batch['m0'][index].real, batch['m0'][index].imag, batch['t1'][index], batch['t2'][index])
-            )
-            maps = _warp(maps[None], transform)[0]
-            mask = _warp(batch['mask'][index][None, None].float(), transform, nearest=True)[0, 0].bool()
+            m0 = _warp(batch['m0'][index][None, None], transform)[0, 0]
+            t1, t2, mask = _warp(
+                torch.stack((batch['t1'][index], batch['t2'][index], batch['mask'][index]))[None],
+                transform,
+                nearest=True,
+            )[0]
+            mask = mask.bool()
             field = batch['bias_field'][index]
             if mask.any():
                 field = field - field[mask].mean()
@@ -371,8 +382,8 @@ class DelicsFramePreparation:
                 field = torch.zeros_like(field)
             multiplier = 1 + batch['bias_strength'][index] * field
             multipliers.append(multiplier)
-            targets['m0'][index] = torch.complex(maps[0], maps[1]) * multiplier
-            targets['t1'][index], targets['t2'][index] = maps[2], maps[3]
+            targets['m0'][index] = m0 * multiplier
+            targets['t1'][index], targets['t2'][index] = t1, t2
             targets['mask'][index] = mask
         rhs = torch.zeros(
             (len(self.basis[0]), batch_size * n_coils, height, width), device=frames.device, dtype=torch.complex64
