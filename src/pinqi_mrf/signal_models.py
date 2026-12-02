@@ -132,10 +132,10 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
     used to build the usual normalized-log subspace lookup at initialization.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path | str) -> None:
         """Load the reference dictionary without changing its sequence history."""
         super().__init__()
-        contents = path.read_bytes()
+        contents = Path(path).read_bytes()
         self.dictionary_sha256 = hashlib.sha256(contents).hexdigest()
         data = loadmat(BytesIO(contents), variable_names=['T1', 'T2', 'I_two'])
         if data['I_two'].shape[-1] != 500:
