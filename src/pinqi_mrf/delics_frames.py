@@ -130,6 +130,9 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     raise ValueError(f'Incomplete radial or frame cache: {case}.')
                 if radial.attrs['reference_file'] != cached.attrs['reference_file']:
                     raise ValueError(f'Frame and radial caches use different references: {case}.')
+                reference_sha256 = radial.attrs.get('reference_sha256')
+                if not reference_sha256 or reference_sha256 != cached.attrs.get('reference_sha256'):
+                    raise ValueError(f'Frame and radial caches require matching fitted reference digests: {case}.')
                 provenance = (radial.attrs['kspace_scale'], radial.attrs['source_file'])
                 slab_scales = radial['slab_scale'][:] if 'slab_scale' in radial else None
                 for file, slice_index in self.samples:
