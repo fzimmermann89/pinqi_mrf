@@ -12,6 +12,8 @@ import numpy as np
 import torch
 
 from pinqi_mrf.acquisition import create_radial_trajectory
+from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.delics_frames import DelicsFrameDataset
 from pinqi_mrf.prepare_delics_frames import save_slice
 from pinqi_mrf.prepare_delics_kspace import create_output_file, write_trajectory_and_dcf
 
@@ -38,13 +40,13 @@ def prepare(case: str, source_folder: Path, output: Path) -> None:
             radial_path = output / 'radial' / f'delics_radial_{case}.h5'
             frame_path = output / 'frames' / f'{case}-t352-c8.h5'
             if radial_path.exists() and frame_path.exists():
-                for path in (radial_path, frame_path):
-                    with h5py.File(path) as cached:
-                        if (
-                            not cached.attrs.get('complete', False)
-                            or cached.attrs.get('reference_sha256') != reference_sha256
-                        ):
-                            raise ValueError(f'Incompatible existing output: {path}')
+                with h5py.File(radial_path) as radial:
+                    if radial.attrs.get('reference_sha256') != reference_sha256:
+                        raise ValueError(f'Incompatible existing output: {radial_path}')
+                dataset = DelicsRadialDataset(
+                    radial_path.parent, case_glob=radial_path.name, case_ids=(case,), include_references=True
+                )
+                DelicsFrameDataset(dataset, frame_path.parent, image_size=256)
                 logging.info('%s: already prepared', case)
                 return
             if radial_path.exists() or frame_path.exists():

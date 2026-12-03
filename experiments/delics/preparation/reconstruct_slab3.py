@@ -8,6 +8,7 @@ import gc
 import hashlib
 import importlib
 import json
+import math
 import resource
 import socket
 import subprocess
@@ -55,6 +56,9 @@ parser.add_argument('--n_iterations', type=int, default=15)
 
 
 args = parser.parse_args()
+for name in ('lambda_perp', 'lambda_mask', 'lambda_global', 'lambda_csm'):
+    if not math.isfinite(getattr(args, name)):
+        parser.error(f'--{name} must be finite')
 if args.batchsize <= 0 or 500 % args.batchsize:
     parser.error('--batchsize must be a positive divisor of 500')
 if args.n_iterations < 1:
