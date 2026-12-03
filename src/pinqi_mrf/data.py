@@ -435,8 +435,8 @@ class BrainwebDataset(torch.utils.data.Dataset):
             raise ValueError('M0 harmonic scaling must be non-negative.')
         if not 0 <= spatial_m0_radial_range[0] <= spatial_m0_radial_range[1] <= 1:
             raise ValueError('M0 radial brightening must use ordered fractions between zero and one.')
-        if spatial_phase_max_rad < 0:
-            raise ValueError('Spatial phase strength must be non-negative.')
+        if not 0 <= spatial_phase_max_rad <= math.tau:
+            raise ValueError('Spatial phase strength must be between zero and 2*pi radians.')
         self.matrix_size = mr2.data.SpatialDimension(1, size, size)
         self.n_coils = n_coils
         self.noise = noise

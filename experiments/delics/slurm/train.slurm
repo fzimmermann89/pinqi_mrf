@@ -22,7 +22,9 @@ test -r "$DELICS_DICTIONARY"
 python=${PINQI_PYTHON:-"$root/.venv/bin/python"}
 run_name="delics-$fold-$SLURM_JOB_ID"
 revision=$(git rev-parse HEAD)
-if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] || ! git diff --quiet "$revision" -- src experiments configs; then
+if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] ||
+    ! git diff --quiet "$revision" -- src experiments configs ||
+    [[ -n $(git ls-files --others -- 'experiments/delics/folds/case*.yaml') ]]; then
     echo 'PINQI sources or configs changed. Submit from a clean checkout pinned to the intended revision.' >&2
     exit 1
 fi

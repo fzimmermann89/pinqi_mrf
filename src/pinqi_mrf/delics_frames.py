@@ -376,6 +376,7 @@ class DelicsFramePreparation:
         }
         multipliers = []
         for index, transform in enumerate(transforms):
+            # M0 follows the same bilinear warp as the frames, including partially covered boundary pixels.
             m0 = _warp(batch['m0'][index][None, None], transform)[0, 0]
             t1, t2, mask = _warp(
                 torch.stack((batch['t1'][index], batch['t2'][index], batch['mask'][index]))[None],

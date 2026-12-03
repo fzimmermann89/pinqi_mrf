@@ -76,6 +76,8 @@ class SubspaceLookup(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
             with torch.inference_mode():
                 (signal,) = simulate_unit_scale(*mesh)
             if n_timepoints is not None:
+                if not 1 <= n_timepoints <= signal.shape[0]:
+                    raise ValueError(f'n_timepoints must be between 1 and {signal.shape[0]}, got {n_timepoints}.')
                 signal = signal[:n_timepoints]
             dictionary = einops.rearrange(signal, 'time ... -> (...) time')
             return mr2.operators.PCACompressionOp(dictionary, n_subspace_coefficients, centering=False)
