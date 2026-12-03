@@ -181,7 +181,7 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
 
     def forward(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> tuple[torch.Tensor]:
         """Interpolate neighbouring physical entries and apply complex M0."""
-        t1, t2 = torch.broadcast_tensors(t1, t2)
+        m0, t1, t2 = torch.broadcast_tensors(m0, t1, t2)
         t1, t2 = t1.clamp(self.t1[0], self.t1[-1]), t2.clamp(self.t2[0], self.t2[-1])
         i = torch.searchsorted(self.t1, t1.contiguous()).clamp(1, len(self.t1) - 1)
         j = torch.searchsorted(self.t2, t2.contiguous()).clamp(1, len(self.t2) - 1)
