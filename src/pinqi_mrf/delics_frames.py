@@ -1,6 +1,5 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
-import math
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -115,8 +114,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         """
         if image_size < 2:
             raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
-        if not 0 <= noise[0] <= noise[1] < math.inf:
-            raise ValueError('Noise bounds must be finite, non-negative and ordered.')
+        if not 0 <= noise[0] <= noise[1] <= torch.finfo(torch.float32).max:
+            raise ValueError('Noise bounds must be ordered and within the non-negative float32 range.')
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder

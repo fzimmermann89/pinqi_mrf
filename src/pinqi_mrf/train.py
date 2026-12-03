@@ -154,8 +154,8 @@ class BaseModule(pl.LightningModule):
             raise ValueError(f'ema_decay must be in [0, 1], got {ema_decay}.')
         if ema_update_interval < 1:
             raise ValueError(f'ema_update_interval must be positive, got {ema_update_interval}.')
-        if not math.isfinite(t2_loss_weight) or t2_loss_weight <= 0:
-            raise ValueError('t2_loss_weight must be positive.')
+        if not 0 < t2_loss_weight <= torch.finfo(torch.float32).max:
+            raise ValueError('t2_loss_weight must be positive and within the float32 range.')
         self.save_hyperparameters(ignore=['signalmodel'])
         if reference_dictionary is not None:
             self.hparams['reference_dictionary'] = str(reference_dictionary)
