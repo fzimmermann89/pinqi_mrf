@@ -37,8 +37,8 @@ def resize_coil_maps(csms: torch.Tensor, support: torch.Tensor, masks: torch.Ten
     """Zoom complex fields to cover BrainWeb tissue, then restore unit coil RSS.
 
     Choose the smallest centred zoom from 1 to 2 covering 99.5% of the brain mask
-    with the original calibration support. Extrapolated unit-norm CSMs alone do
-    not identify where calibration data were available.
+    with the original calibration support. If none reaches 99.5%, use the
+    smallest zoom with the highest coverage.
     """
     height, width = masks.shape[-2:]
     zooms = torch.linspace(1, 2, 41, device=csms.device)
@@ -58,7 +58,7 @@ def resize_coil_maps(csms: torch.Tensor, support: torch.Tensor, masks: torch.Ten
         )
         coverage = (expanded & mask).sum((-2, -1)) / mask.sum().clamp_min(1)
         candidates = (coverage >= 0.995).nonzero()
-        index = int(candidates[0, 0]) if len(candidates) else len(zooms) - 1
+        index = int(candidates[0, 0]) if len(candidates) else int(coverage.argmax())
         n_coils = len(csm)
         channels = torch.view_as_real(csm[:, 0]).permute(0, 3, 1, 2).reshape(1, 2 * n_coils, *csm.shape[-2:])
         channels = functional.grid_sample(channels, grid[index : index + 1], padding_mode='border', align_corners=False)
@@ -89,6 +89,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         self,
         reference: DelicsRadialDataset[Literal[True]],
         folder: Path,
+        *,
+        image_size: int,
         n_timepoints: int = 352,
         n_coils: int = 8,
         noise: tuple[float, float] = (0.002, 0.006),
@@ -101,15 +103,21 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
             Radial dataset supplying the training partition, valid slices and reference maps.
         folder
             Directory of prepared subject HDF5 caches.
+        image_size
+            Expected square in-plane reconstruction size.
         n_timepoints
             Number of initial RF pulses retained in the simulated acquisition.
         n_coils
             Number of virtual coils stored in the prepared cache.
         noise
-            Uniform range for complex k-space noise RMS, after the cached signal scaling.
+            Uniform range within [0, 1] for complex k-space noise RMS after the cached signal scaling.
         """
-        if not 0 <= noise[0] <= noise[1]:
-            raise ValueError('Noise bounds must be non-negative and ordered.')
+        if image_size < 2:
+            raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
+        if n_timepoints < 1:
+            raise ValueError('The frame prefix must contain at least one time point.')
+        if not 0 <= noise[0] <= noise[1] <= 1:
+            raise ValueError('Frame noise RMS bounds must be ordered and within [0, 1] in scaled signal units.')
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder
@@ -142,9 +150,23 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     frames = group['frames']
                     if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
                         raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
-                    for name in ('m0', 't1', 't2', 'mask'):
+                    if frames.shape[-2:] != (image_size, image_size):
+                        raise ValueError(
+                            f'Expected {image_size} x {image_size} frames: {case}, slice {slice_index}; '
+                            f'got {frames.shape[-2:]}.'
+                        )
+                    for name, dtype in (
+                        ('m0', np.complex64),
+                        ('t1', np.float32),
+                        ('t2', np.float32),
+                        ('mask', np.bool_),
+                    ):
                         if name not in group or group[name].shape != frames.shape[-2:]:
                             raise ValueError(f'Invalid {name} dimensions: {case}, slice {slice_index}.')
+                        if group[name].dtype != np.dtype(dtype):
+                            raise ValueError(
+                                f'Invalid {name} dtype: {case}, slice {slice_index}; expected {np.dtype(dtype)}.'
+                            )
                     if frames.dtype != np.dtype([('r', '<f2'), ('i', '<f2')]):
                         raise ValueError(f'Expected packed complex32 frames: {case}, slice {slice_index}.')
 
@@ -357,11 +379,14 @@ class DelicsFramePreparation:
         }
         multipliers = []
         for index, transform in enumerate(transforms):
-            maps = torch.stack(
-                (batch['m0'][index].real, batch['m0'][index].imag, batch['t1'][index], batch['t2'][index])
-            )
-            maps = _warp(maps[None], transform)[0]
-            mask = _warp(batch['mask'][index][None, None].float(), transform, nearest=True)[0, 0].bool()
+            # M0 follows the same bilinear warp as the frames, including partially covered boundary pixels.
+            m0 = _warp(batch['m0'][index][None, None], transform)[0, 0]
+            t1, t2, mask = _warp(
+                torch.stack((batch['t1'][index], batch['t2'][index], batch['mask'][index]))[None],
+                transform,
+                nearest=True,
+            )[0]
+            mask = mask.bool()
             field = batch['bias_field'][index]
             if mask.any():
                 field = field - field[mask].mean()
@@ -370,8 +395,8 @@ class DelicsFramePreparation:
                 field = torch.zeros_like(field)
             multiplier = 1 + batch['bias_strength'][index] * field
             multipliers.append(multiplier)
-            targets['m0'][index] = torch.complex(maps[0], maps[1]) * multiplier
-            targets['t1'][index], targets['t2'][index] = maps[2], maps[3]
+            targets['m0'][index] = m0 * multiplier
+            targets['t1'][index], targets['t2'][index] = t1, t2
             targets['mask'][index] = mask
         rhs = torch.zeros(
             (len(self.basis[0]), batch_size * n_coils, height, width), device=frames.device, dtype=torch.complex64
@@ -393,5 +418,6 @@ class DelicsFramePreparation:
             del images, spectrum, normal
         del frames
         rhs = rhs.reshape(len(self.basis[0]), batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
-        rhs.add_(self.noise_rhs(targets['noise_std'], n_coils))
+        if targets['noise_std'].any():
+            rhs.add_(self.noise_rhs(targets['noise_std'], n_coils))
         return rhs, targets

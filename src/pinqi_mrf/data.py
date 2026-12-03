@@ -336,7 +336,7 @@ def spatial_parameter_multiplier(
     ``radial_fraction`` (a scalar means zero to that value); its centre and radii follow
     the tissue bounding box.
     """
-    foreground = mask.squeeze()
+    foreground = mask.reshape(mask.shape[-2:])
     multiplier = torch.ones_like(foreground, dtype=torch.float32)
     if not foreground.any():
         return multiplier.reshape_as(mask)
@@ -394,7 +394,9 @@ class BrainwebDataset(torch.utils.data.Dataset):
         noise: tuple[float, float] = (0.0, 0.05),
         t1_bounds: tuple[float, float] = (0.1, 4.0),
         t2_bounds: tuple[float, float] = (0.01, 2.5),
-        orientation: Sequence[Literal['axial', 'coronal', 'sagittal']] = ('axial',),
+        orientation: Literal['axial', 'coronal', 'sagittal'] | Sequence[Literal['axial', 'coronal', 'sagittal']] = (
+            'axial',
+        ),
         spatial_smooth_fraction: float = 0.4,
         spatial_m0_smooth_range: tuple[float, float] = (0.2, 0.8),
         spatial_m0_degree_two_scale: float = 2.0,
@@ -415,20 +417,28 @@ class BrainwebDataset(torch.utils.data.Dataset):
         90th percentile of the absolute centered phase, rather than its maximum.
         Validation uses the same map augmentation with fixed slice seeds.
         """
+        strengths = (
+            spatial_smooth_fraction,
+            *spatial_m0_smooth_range,
+            spatial_noise_fraction,
+            spatial_m0_degree_two_scale,
+            *spatial_m0_radial_range,
+            spatial_phase_max_rad,
+        )
+        if not all(map(math.isfinite, strengths)):
+            raise ValueError('Spatial augmentation strengths and ranges must be finite.')
         if (
             min(spatial_smooth_fraction, *spatial_m0_smooth_range, spatial_noise_fraction) < 0
             or spatial_m0_smooth_range[0] > spatial_m0_smooth_range[1]
             or max(spatial_smooth_fraction, spatial_m0_smooth_range[1]) + spatial_noise_fraction >= 1
         ):
             raise ValueError('Spatial magnitude fractions must be non-negative and sum to less than one.')
-        if (
-            spatial_m0_degree_two_scale < 0
-            or min(spatial_m0_radial_range) < 0
-            or spatial_m0_radial_range[0] > spatial_m0_radial_range[1]
-        ):
-            raise ValueError('M0 harmonic scaling and radial bounds must be non-negative, with ordered bounds.')
-        if spatial_phase_max_rad < 0:
-            raise ValueError('Spatial phase strength must be non-negative.')
+        if not 0 <= spatial_m0_degree_two_scale <= 100:
+            raise ValueError('M0 degree-two harmonic scaling must be between zero and 100.')
+        if not 0 <= spatial_m0_radial_range[0] <= spatial_m0_radial_range[1] <= 1:
+            raise ValueError('M0 radial brightening must use ordered fractions between zero and one.')
+        if not 0 <= spatial_phase_max_rad <= math.tau:
+            raise ValueError('Spatial phase strength must be between zero and 2*pi radians.')
         self.matrix_size = mr2.data.SpatialDimension(1, size, size)
         self.n_coils = n_coils
         self.noise = noise
@@ -443,7 +453,7 @@ class BrainwebDataset(torch.utils.data.Dataset):
         self.global_m0_magnitude_range = global_m0_magnitude_range
         self.random = random
         self.folder = folder
-        self.orientation = tuple(orientation)
+        self.orientation = (orientation,) if isinstance(orientation, str) else tuple(orientation)
         self._build_phantom()
 
     def _build_phantom(self) -> None:
@@ -501,7 +511,7 @@ class BrainwebDataset(torch.utils.data.Dataset):
                 sigma_ppm=1.0,
                 seed=seed,
             ).float()[0]
-            foreground = mask.squeeze().bool()
+            foreground = mask.reshape(mask.shape[-2:]).bool()
             phase -= phase[foreground].mean()
             phase /= torch.quantile(phase[foreground].abs(), 0.9).clamp_min(1e-6)
             strength = self.spatial_phase_max_rad * torch.rand((), generator=rng.generator)
