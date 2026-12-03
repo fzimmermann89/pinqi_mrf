@@ -1,6 +1,6 @@
 """Supervised DELICS training from scratch, with optional BrainWeb examples."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
@@ -76,13 +76,17 @@ class SupervisedModule(BaseModule):
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Require subject and dictionary provenance when resuming supervised training."""
+        """Check provenance and scheduler compatibility when resuming supervised training."""
         if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
             data = self.trainer.datamodule
             if data is None or type(data).__qualname__ not in checkpoint:
                 raise ValueError('A DELICS training resume requires the saved data module subject split.')
             if self.reference_dictionary_sha256 is not None and 'reference_dictionary_sha256' not in checkpoint:
                 raise ValueError('This older checkpoint has no DELICS dictionary checksum and cannot resume training.')
+            hparams = checkpoint.get('hyper_parameters')
+            schedule = hparams.get('lr_schedule', 'onecycle') if isinstance(hparams, Mapping) else 'onecycle'
+            if schedule != self.hparams.lr_schedule:
+                raise ValueError('Cannot change lr_schedule when resuming supervised training.')
         super().on_load_checkpoint(checkpoint)
 
     def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
@@ -264,7 +268,7 @@ class SupervisedModule(BaseModule):
             self.log_scored_slice_metrics(metric_prefix, result)
             if (
                 not clipped
-                and batch_idx in self.validation_image_batches.get(prefix, set())
+                and batch_idx in self.validation_image_batches.get(prefix, {})
                 and self.trainer.is_global_zero
             ):
                 self._store_validation_images(
@@ -274,6 +278,7 @@ class SupervisedModule(BaseModule):
                     batch['reference_m0'].to(self.device)[:, None, None],
                     baseline[0],
                     predictions[0],
+                    batch_idx=batch_idx,
                 )
 
 

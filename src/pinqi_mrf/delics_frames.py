@@ -113,6 +113,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         noise
             Uniform range for complex k-space noise RMS, after the cached signal scaling.
         """
+        if image_size < 2:
+            raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
         if not 0 <= noise[0] <= noise[1] < math.inf:
             raise ValueError('Noise bounds must be finite, non-negative and ordered.')
         self.files = reference.files

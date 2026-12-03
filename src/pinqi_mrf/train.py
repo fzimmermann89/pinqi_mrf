@@ -218,7 +218,7 @@ class BaseModule(pl.LightningModule):
         )
         self.validation_metric_totals: dict[str, torch.Tensor] = {}
         self.validation_step_outputs: dict[str, list[ValidationFigureData]] = {}
-        self.validation_image_batches: dict[str, set[int]] = {}
+        self.validation_image_batches: dict[str, dict[int, list[int] | slice]] = {}
         self.subspace_gram: SubspaceNonUniformFastFourierOpGramOp | None = None
         self.subspace_gram_scale: torch.Tensor | None = None
         self.noise_sampler: WhiteKspaceSubspaceRhsNoiseSampler | None = None
@@ -240,6 +240,11 @@ class BaseModule(pl.LightningModule):
                 raise ValueError('The checkpoint uses a different DELICS reference dictionary.')
         elif self.reference_dictionary_sha256 is not None:
             rank_zero_warn('This older checkpoint has no DELICS dictionary checksum; identity is unverified.')
+        hparams = checkpoint.get('hyper_parameters')
+        if isinstance(hparams, Mapping):
+            for name in ('relaxation_bounds', 'parameter_ranges'):
+                if name in hparams and tuple(map(tuple, hparams[name])) != tuple(map(tuple, self.hparams[name])):
+                    raise ValueError(f'The checkpoint uses different {name}.')
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):
@@ -295,10 +300,15 @@ class BaseModule(pl.LightningModule):
             limit = (
                 self.trainer.num_sanity_val_batches if self.trainer.sanity_checking else self.trainer.num_val_batches
             )[loader_id]
-            batches = {index // (loader.batch_size or 1) for index in indices}
-            self.validation_image_batches[f'val_{loader_id}'] = {idx for idx in batches if idx < limit} or (
-                {0} if batches and limit > 0 else set()
-            )
+            offsets: dict[int, list[int]] = {}
+            for index in sorted(set(indices)):
+                batch_idx, offset = divmod(index, loader.batch_size or 1)
+                if batch_idx < limit:
+                    offsets.setdefault(batch_idx, []).append(offset)
+            self.validation_image_batches[f'val_{loader_id}'] = {
+                batch_idx: selected if self.trainer.world_size == 1 else slice(None)
+                for batch_idx, selected in offsets.items()
+            } or ({0: slice(None)} if indices and limit > 0 else {})
 
     def optimizer_step(
         self,
@@ -988,21 +998,24 @@ class BaseModule(pl.LightningModule):
         target_m0: torch.Tensor,
         baseline_m0: torch.Tensor,
         prediction_m0: torch.Tensor,
+        *,
+        batch_idx: int | None = None,
     ) -> None:
-        """Append one selected validation batch for epoch-end figure logging."""
-        target_m0 = target_m0.detach().cpu()
-        display_mask = torch.stack([self._head_mask(sample) for sample in target_m0]).reshape(mask.shape)
+        """Append the selected slices for epoch-end figure logging."""
+        selected = slice(None) if batch_idx is None else self.validation_image_batches[loader_id][batch_idx]
+        target_m0 = target_m0[selected].detach().cpu()
+        display_mask = torch.stack([self._head_mask(sample) for sample in target_m0]).reshape(-1, *mask.shape[1:])
         self.validation_step_outputs.setdefault(loader_id, []).append(
             ValidationFigureData(
-                target_m0=target_m0.detach().cpu(),
-                baseline_m0=baseline_m0.detach().cpu(),
-                prediction_m0=prediction_m0.detach().cpu(),
-                target_t1=result.t1.target.detach().cpu(),
-                baseline_t1=result.t1.baseline.detach().cpu(),
-                prediction_t1=result.t1.prediction.detach().cpu(),
-                target_t2=result.t2.target.detach().cpu(),
-                baseline_t2=result.t2.baseline.detach().cpu(),
-                prediction_t2=result.t2.prediction.detach().cpu(),
+                target_m0=target_m0,
+                baseline_m0=baseline_m0[selected].detach().cpu(),
+                prediction_m0=prediction_m0[selected].detach().cpu(),
+                target_t1=result.t1.target[selected].detach().cpu(),
+                baseline_t1=result.t1.baseline[selected].detach().cpu(),
+                prediction_t1=result.t1.prediction[selected].detach().cpu(),
+                target_t2=result.t2.target[selected].detach().cpu(),
+                baseline_t2=result.t2.baseline[selected].detach().cpu(),
+                prediction_t2=result.t2.prediction[selected].detach().cpu(),
                 mask=display_mask,
             )
         )
@@ -1094,9 +1107,15 @@ class BaseModule(pl.LightningModule):
                 batch_size=batch_size,
                 add_dataloader_idx=False,
             )
-        if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
+        if batch_idx in self.validation_image_batches.get(prefix, {}) and self.trainer.is_global_zero:
             self._store_validation_images(
-                prefix, result, mask, batch['m0'][:, None, None], baseline_parameters[0], prediction_parameters[0]
+                prefix,
+                result,
+                mask,
+                batch['m0'][:, None, None],
+                baseline_parameters[0],
+                prediction_parameters[0],
+                batch_idx=batch_idx,
             )
 
     def _kspace_validation_step(
@@ -1128,7 +1147,7 @@ class BaseModule(pl.LightningModule):
             batch_size=len(mask),
             add_dataloader_idx=False,
         )
-        if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
+        if batch_idx in self.validation_image_batches.get(prefix, {}) and self.trainer.is_global_zero:
             self._store_validation_images(
                 prefix,
                 result,
@@ -1136,6 +1155,7 @@ class BaseModule(pl.LightningModule):
                 batch['reference_m0'].to(self.device)[:, None, None],
                 baseline_parameters[0],
                 prediction_parameters[0],
+                batch_idx=batch_idx,
             )
 
     def validation_loader_type(self, dataloader_idx: int) -> ValidationLoaderType:
@@ -1332,6 +1352,10 @@ class BaseModule(pl.LightningModule):
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Configure optimizer and learning-rate scheduler."""
+        lr = self.hparams.lr
+        scalar_lr = lr * self.hparams.scalar_lr_multiplier
+        if not (0 <= lr < math.inf and 0 <= scalar_lr < math.inf):
+            raise ValueError('The base and scalar learning rates must be finite and non-negative.')
         scalar_names = ('lambdas_raw', 'rezero')
         params, scalar_params = [], []
         for name, parameter in self.named_parameters():
@@ -1344,12 +1368,8 @@ class BaseModule(pl.LightningModule):
 
         optimizer = torch.optim.AdamW(
             [
-                {'params': params, 'weight_decay': self.hparams.weight_decay, 'lr': self.hparams.lr},
-                {
-                    'params': scalar_params,
-                    'weight_decay': 0.0,
-                    'lr': self.hparams.lr * self.hparams.scalar_lr_multiplier,
-                },
+                {'params': params, 'weight_decay': self.hparams.weight_decay, 'lr': lr},
+                {'params': scalar_params, 'weight_decay': 0.0, 'lr': scalar_lr},
             ],
             betas=(0.9 if self.hparams.adam_beta1 is None else self.hparams.adam_beta1, 0.999),
         )
@@ -1364,7 +1384,7 @@ class BaseModule(pl.LightningModule):
         else:
             scheduler = torch.optim.lr_scheduler.OneCycleLR(
                 optimizer,
-                max_lr=[self.hparams.lr, self.hparams.scalar_lr_multiplier * self.hparams.lr],
+                max_lr=[lr, scalar_lr],
                 total_steps=int(self.trainer.estimated_stepping_batches),
                 pct_start=0.1,
                 div_factor=20,
