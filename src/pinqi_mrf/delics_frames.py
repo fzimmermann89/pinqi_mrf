@@ -417,5 +417,6 @@ class DelicsFramePreparation:
             del images, spectrum, normal
         del frames
         rhs = rhs.reshape(len(self.basis[0]), batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
-        rhs.add_(self.noise_rhs(targets['noise_std'], n_coils))
+        if targets['noise_std'].any():
+            rhs.add_(self.noise_rhs(targets['noise_std'], n_coils))
         return rhs, targets

@@ -233,8 +233,8 @@ class BaseModule(pl.LightningModule):
                 if key.startswith(('subspace_gram.', 'noise_sampler.', 'current_subspace_gram_in.')):
                     del state_dict[key]
 
-    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Check dictionary provenance and discard runtime acquisition caches."""
+    def _check_checkpoint_signal_model(self, checkpoint: Mapping[str, object]) -> None:
+        """Check the dictionary and lookup grid before restoring model buffers."""
         if 'reference_dictionary_sha256' in checkpoint:
             if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
                 raise ValueError('The checkpoint uses a different DELICS reference dictionary.')
@@ -245,6 +245,10 @@ class BaseModule(pl.LightningModule):
             for name in ('relaxation_bounds', 'parameter_ranges'):
                 if name in hparams and tuple(map(tuple, hparams[name])) != tuple(map(tuple, self.hparams[name])):
                     raise ValueError(f'The checkpoint uses different {name}.')
+
+    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
+        """Check dictionary provenance and discard runtime acquisition caches."""
+        self._check_checkpoint_signal_model(checkpoint)
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):
@@ -493,13 +497,14 @@ class BaseModule(pl.LightningModule):
             scales.append(torch.quantile(values[support], 0.9) if support.any() else values.new_tensor(1.0))
         m0_scale = torch.stack(scales).clamp_min(1e-8).detach()
         m0_scale = m0_scale.reshape(-1, *([1] * (mask.ndim - 1)))
-        count = parameter_mask.flatten(1).sum(1).clamp_min(1)
+        count = parameter_mask.flatten(1).sum(1)
+        scored_slices = count.count_nonzero().clamp_min(1)
         final_iteration = len(predictions) - 1
         for iteration, (prediction, weight) in enumerate(zip(predictions, self.hparams.loss_weights, strict=True)):
             prediction_parameters = tuple(parameter.squeeze(1, 2) for parameter in prediction)
             m0_difference = (prediction_parameters[0].abs() - target_m0) / m0_scale
             inside_error = torch.where(parameter_mask, m0_difference.square(), 0.0)
-            m0_loss = (inside_error.flatten(1).sum(1) / count).mean()
+            m0_loss = (inside_error.flatten(1).sum(1) / count.clamp_min(1)).sum() / scored_slices
             if not has_parameters:
                 relaxation_losses = [m0_loss.new_zeros(())] * 2
             elif self.hparams.relaxation_loss == 'log_l1':

@@ -123,6 +123,7 @@ class FineTuneModule(BaseModule):
         state_dict = checkpoint['state_dict']
         if not isinstance(state_dict, dict):
             raise TypeError(f'{checkpoint_path} state_dict must be a dictionary.')
+        self._check_checkpoint_signal_model(checkpoint)
         state_dict = dict(state_dict)
         if not any(key.startswith('pinqi_ema.') for key in state_dict):
             state_dict.update(

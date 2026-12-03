@@ -84,9 +84,10 @@ class SupervisedModule(BaseModule):
             if self.reference_dictionary_sha256 is not None and 'reference_dictionary_sha256' not in checkpoint:
                 raise ValueError('This older checkpoint has no DELICS dictionary checksum and cannot resume training.')
             hparams = checkpoint.get('hyper_parameters')
-            schedule = hparams.get('lr_schedule', 'onecycle') if isinstance(hparams, Mapping) else 'onecycle'
-            if schedule != self.hparams.lr_schedule:
-                raise ValueError('Cannot change lr_schedule when resuming supervised training.')
+            hparams = hparams if isinstance(hparams, Mapping) else {}
+            for name, default in (('lr_schedule', 'onecycle'), ('adam_beta1', None)):
+                if hparams.get(name, default) != self.hparams[name]:
+                    raise ValueError(f'Cannot change {name} when resuming supervised training.')
         super().on_load_checkpoint(checkpoint)
 
     def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
@@ -418,23 +419,24 @@ class SupervisedDataModule(DataModule):
         _ = stage
         if self.delics_train_dataset is not None:
             return
-        self.delics_train_dataset = self.build_delics_dataset(
+        delics_train = self.build_delics_dataset(
             case_ids=self.train_case_ids, slice_trim=(0, 0), include_references=True
         )
-        self.delics_val_dataset = self.build_delics_dataset(
+        delics_val = self.build_delics_dataset(
             case_ids=self.delics_val_case_ids, slice_trim=self.val_slice_trim, include_references=True
         )
-        self.delics_val_dataset.delics_noise_std = self.val_noise_std
-        train_files = {p.resolve() for p, _case in self.delics_train_dataset.files}
-        val_files = {p.resolve() for p, _case in self.delics_val_dataset.files}
+        delics_val.delics_noise_std = self.val_noise_std
+        train_files = {p.resolve() for p, _case in delics_train.files}
+        val_files = {p.resolve() for p, _case in delics_val.files}
         if train_files & val_files:
             raise ValueError('DELICS partitions resolve to shared files.')
         for dataset, requested in [
-            (self.delics_train_dataset, self.train_case_ids),
-            (self.delics_val_dataset, self.delics_val_case_ids),
+            (delics_train, self.train_case_ids),
+            (delics_val, self.delics_val_case_ids),
         ]:
             if {case for _path, case in dataset.files} != set(requested):
                 raise ValueError('A requested DELICS case is missing from the cache.')
+        prepared_train: DelicsRadialDataset[Literal[True]] | DelicsFrameDataset = delics_train
         if self.frame_folder is not None:
             model = self.trainer.lightning_module if self.trainer is not None else None
             if isinstance(model, SupervisedModule) and self.frame_timepoints != model.signalmodel.n_timepoints:
@@ -442,8 +444,8 @@ class SupervisedDataModule(DataModule):
                     f'Frame cache prefix ({self.frame_timepoints}) must match the model signal prefix '
                     f'({model.signalmodel.n_timepoints}).'
                 )
-            self.delics_train_dataset = DelicsFrameDataset(
-                self.delics_train_dataset,
+            prepared_train = DelicsFrameDataset(
+                delics_train,
                 self.frame_folder,
                 image_size=self.size,
                 n_timepoints=self.frame_timepoints,
@@ -453,18 +455,12 @@ class SupervisedDataModule(DataModule):
         if self.brainweb_loss_weight:
             if self.brainweb_train_folder is None or self.brainweb_val_folder is None:
                 raise RuntimeError('Missing BrainWeb partitions.')
-            train = {p.resolve() for p in self.brainweb_train_folder.glob('s??.h5')}
-            val = {p.resolve() for p in self.brainweb_val_folder.glob('s??.h5')}
-            if not train or not val or train & val or {p.name for p in train} & {p.name for p in val}:
+            train = self._brainweb_subjects(self.brainweb_train_folder)
+            val = self._brainweb_subjects(self.brainweb_val_folder)
+            if not train or not val or set(train) & set(val):
                 raise ValueError('BrainWeb subjects must be nonempty and disjoint.')
-            self.brainweb_split = {
-                'brainweb_train_case_ids': tuple(sorted(p.name for p in train)),
-                'brainweb_val_case_ids': tuple(sorted(p.name for p in val)),
-            }
-            self.brainweb_train_dataset = self.build_brainweb_dataset(
-                orientation=('axial', 'coronal', 'sagittal'), random=True
-            )
-            self.brainweb_validation = BrainwebDataset(
+            brainweb_train = self.build_brainweb_dataset(orientation=('axial', 'coronal', 'sagittal'), random=True)
+            brainweb_val = BrainwebDataset(
                 folder=self.brainweb_val_folder,
                 size=self.size,
                 n_coils=self.n_coils,
@@ -474,6 +470,23 @@ class SupervisedDataModule(DataModule):
                 orientation=('axial',),
                 random=False,
             )
+            self.brainweb_train_dataset = brainweb_train
+            self.brainweb_validation = brainweb_val
+            self.brainweb_split = {'brainweb_train_case_ids': train, 'brainweb_val_case_ids': val}
+        self.delics_val_dataset = delics_val
+        self.delics_train_dataset = prepared_train
+
+    @staticmethod
+    def _brainweb_subjects(folder: Path) -> tuple[str, ...]:
+        """Read subject IDs from the cached phantoms."""
+        subjects = []
+        for path in folder.glob('s??.h5'):
+            with h5py.File(path, 'r') as handle:
+                subject = int(handle.attrs['subject'])
+            subjects.append(f's{subject:02d}.h5')
+        if len(set(subjects)) != len(subjects):
+            raise ValueError(f'BrainWeb partition contains duplicate subjects: {folder}')
+        return tuple(sorted(subjects))
 
     @staticmethod
     def build_dataloader(
@@ -518,6 +531,8 @@ class SupervisedDataModule(DataModule):
         if self.brainweb_loss_weight:
             if self.brainweb_train_dataset is None:
                 raise RuntimeError('Missing BrainWeb training dataset.')
+            if self.trainer is not None and self.trainer.world_size > 1:
+                raise ValueError('Mixed DELICS and BrainWeb training requires a single device.')
             sampler = torch.utils.data.RandomSampler(
                 self.brainweb_train_dataset,
                 replacement=True,

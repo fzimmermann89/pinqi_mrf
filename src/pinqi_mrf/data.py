@@ -336,7 +336,7 @@ def spatial_parameter_multiplier(
     ``radial_fraction`` (a scalar means zero to that value); its centre and radii follow
     the tissue bounding box.
     """
-    foreground = mask.squeeze()
+    foreground = mask.reshape(mask.shape[-2:])
     multiplier = torch.ones_like(foreground, dtype=torch.float32)
     if not foreground.any():
         return multiplier.reshape_as(mask)
@@ -509,7 +509,7 @@ class BrainwebDataset(torch.utils.data.Dataset):
                 sigma_ppm=1.0,
                 seed=seed,
             ).float()[0]
-            foreground = mask.squeeze().bool()
+            foreground = mask.reshape(mask.shape[-2:]).bool()
             phase -= phase[foreground].mean()
             phase /= torch.quantile(phase[foreground].abs(), 0.9).clamp_min(1e-6)
             strength = self.spatial_phase_max_rad * torch.rand((), generator=rng.generator)
