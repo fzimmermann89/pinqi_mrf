@@ -22,29 +22,45 @@ test -r "$DELICS_DICTIONARY"
 python=${PINQI_PYTHON:-"$root/.venv/bin/python"}
 run_name="delics-$fold-$SLURM_JOB_ID"
 revision=$(git rev-parse HEAD)
-if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] || ! git diff --quiet "$revision" -- src experiments configs; then
+if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] ||
+    ! git diff --quiet "$revision" -- src experiments configs ||
+    [[ -n $(git ls-files --others -- 'experiments/delics/folds/case*.yaml') ]]; then
     echo 'PINQI sources or configs changed. Submit from a clean checkout pinned to the intended revision.' >&2
     exit 1
 fi
 printf 'PINQI source revision: %s\n' "$revision"
 
-# Cache only the required files. The lock prevents concurrent copies on the same node.
+job_data=
+runtime=
+cleanup() {
+    if [[ -n "$job_data" ]]; then rm -rf -- "$job_data"; fi
+    if [[ -n "$runtime" ]]; then rm -rf -- "$runtime"; fi
+}
+trap cleanup EXIT
+
+# Give each job hard links to its staged files. rsync replaces shared files by rename.
 data="$DELICS_CACHE"
 if mountpoint -q /gpu-scratch; then
     cache_key=$(printf '%s' "$(realpath "$data")" | sha256sum | cut -c1-16)
     local_data="/gpu-scratch/$USER/pinqi-mrf/$cache_key"
     mkdir -p "$local_data/radial" "$local_data/frames"
+    job_data=$(mktemp -d "$local_data/job-$SLURM_JOB_ID.XXXXXX")
+    mkdir "$job_data/radial" "$job_data/frames"
     (
         flock 9
         for config in "$experiment"/folds/case*.yaml; do
             case_id=$(basename "$config" .yaml)
-            rsync -a "$data/radial/delics_radial_$case_id.h5" "$local_data/radial/"
+            radial="radial/delics_radial_$case_id.h5"
+            rsync -aL "$data/$radial" "$local_data/radial/"
+            ln "$local_data/$radial" "$job_data/$radial"
             if [[ "$case_id" != "$fold" ]]; then
-                rsync -a "$data/frames/$case_id-t352-c8.h5" "$local_data/frames/"
+                frames="frames/$case_id-t352-c8.h5"
+                rsync -aL "$data/$frames" "$local_data/frames/"
+                ln "$local_data/$frames" "$job_data/$frames"
             fi
         done
     ) 9>"$local_data/.stage.lock"
-    data="$local_data"
+    data="$job_data"
 fi
 
 # Use offline logging by default. HPC users can opt in to their existing proxy setup.
@@ -54,7 +70,6 @@ if [[ "$WANDB_MODE" == online && -n "${PINQI_PROXYCHAINS_DIR:-}" ]]; then
     test -r "$PINQI_PROXYCHAINS_DIR/libproxychains.so.4"
     ca_source=$("$python" -c 'import certifi; print(certifi.where())')
     runtime=$(mktemp -d)
-    trap 'rm -rf "$runtime"' EXIT
     cp "$ca_source" "$runtime/cacert.pem"
     export REQUESTS_CA_BUNDLE="$runtime/cacert.pem" SSL_CERT_FILE="$runtime/cacert.pem"
     export PROXYCHAINS_QUIET_MODE=1 WANDB_X_REQUIRE_LEGACY_SERVICE=true

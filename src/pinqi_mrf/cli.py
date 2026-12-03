@@ -117,8 +117,11 @@ class PinqiLightningCLI(LightningCLI):
         if budget is not None:
             if not 0 <= budget <= 1:
                 raise ValueError('activation_memory_budget must be between zero and one.')
-            if hasattr(torch._functorch.config, 'activation_memory_budget'):
-                torch._functorch.config.activation_memory_budget = budget
+            if not hasattr(torch._functorch.config, 'activation_memory_budget'):
+                raise ValueError(
+                    'This PyTorch build does not support activation_memory_budget. Upgrade PyTorch or unset it.'
+                )
+            torch._functorch.config.activation_memory_budget = budget
         run_id = datetime.now(UTC).strftime('%Y%m%d-%H%M%S')
         if self.subcommand == 'supervised':
             run_id = f'{run_id}-{uuid4().hex[:8]}'
