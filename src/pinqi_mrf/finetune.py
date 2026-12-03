@@ -123,9 +123,7 @@ class FineTuneModule(BaseModule):
         state_dict = checkpoint['state_dict']
         if not isinstance(state_dict, dict):
             raise TypeError(f'{checkpoint_path} state_dict must be a dictionary.')
-        if self.reference_dictionary_sha256 is not None and 'reference_dictionary_sha256' not in checkpoint:
-            raise ValueError(f'{checkpoint_path} has no DELICS dictionary checksum and cannot initialize fine-tuning.')
-        self._check_checkpoint_signal_model(checkpoint)
+        self._check_checkpoint_signal_model(checkpoint, require_checksum=True)
         state_dict = dict(state_dict)
         if not any(key.startswith('pinqi_ema.') for key in state_dict):
             state_dict.update(

@@ -81,8 +81,6 @@ class SupervisedModule(BaseModule):
             data = self.trainer.datamodule
             if data is None or type(data).__qualname__ not in checkpoint:
                 raise ValueError('A DELICS training resume requires the saved data module subject split.')
-            if self.reference_dictionary_sha256 is not None and 'reference_dictionary_sha256' not in checkpoint:
-                raise ValueError('This older checkpoint has no DELICS dictionary checksum and cannot resume training.')
             hparams = checkpoint.get('hyper_parameters')
             hparams = hparams if isinstance(hparams, Mapping) else {}
             for name, default in (

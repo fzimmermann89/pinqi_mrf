@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import wandb
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.rank_zero import rank_zero_warn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from matplotlib.colors import Colormap
@@ -233,12 +234,16 @@ class BaseModule(pl.LightningModule):
                 if key.startswith(('subspace_gram.', 'noise_sampler.', 'current_subspace_gram_in.')):
                     del state_dict[key]
 
-    def _check_checkpoint_signal_model(self, checkpoint: Mapping[str, object]) -> None:
+    def _check_checkpoint_signal_model(
+        self, checkpoint: Mapping[str, object], *, require_checksum: bool = False
+    ) -> None:
         """Check the dictionary and lookup grid before restoring model buffers."""
         if 'reference_dictionary_sha256' in checkpoint:
             if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
                 raise ValueError('The checkpoint uses a different DELICS reference dictionary.')
         elif self.reference_dictionary_sha256 is not None:
+            if require_checksum:
+                raise ValueError('This checkpoint has no DELICS dictionary checksum and cannot initialize training.')
             rank_zero_warn('This older checkpoint has no DELICS dictionary checksum; identity is unverified.')
         hparams = checkpoint.get('hyper_parameters')
         if isinstance(hparams, Mapping):
@@ -248,7 +253,8 @@ class BaseModule(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
         """Check dictionary provenance and discard runtime acquisition caches."""
-        self._check_checkpoint_signal_model(checkpoint)
+        fitting = self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING
+        self._check_checkpoint_signal_model(checkpoint, require_checksum=fitting)
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):

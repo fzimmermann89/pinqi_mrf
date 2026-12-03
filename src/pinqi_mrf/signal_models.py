@@ -61,6 +61,26 @@ class SubspaceLookup(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
                     f'got ({minimum}, {maximum}).'
                 )
         self.parameter_transform = parameter_transform
+        if isinstance(signalmodel, ReleasedDelics):
+            endpoints = parameter_transform.normalized_to_physical(
+                *(
+                    axis.new_tensor((minimum, maximum))
+                    for axis, (minimum, maximum, _) in zip(
+                        (signalmodel.t1, signalmodel.t2), parameter_ranges, strict=True
+                    )
+                )
+            )
+            for name, grid, axis in zip(('T1', 'T2'), endpoints, (signalmodel.t1, signalmodel.t2), strict=True):
+                bounds = axis[[0, -1]]
+                # The float32 log/exp transform can round an otherwise matching endpoint.
+                beyond = torch.stack((grid[0] < bounds[0], grid[1] > bounds[1]))
+                if (
+                    not grid.isfinite().all()
+                    or (beyond & ~torch.isclose(grid, bounds, rtol=16 * torch.finfo(axis.dtype).eps, atol=0)).any()
+                ):
+                    raise ValueError(
+                        f'The {name} lookup range {grid.tolist()} s exceeds the dictionary {bounds.tolist()} s.'
+                    )
 
         def simulate_unit_scale(*parameters: torch.Tensor) -> tuple[torch.Tensor]:
             relaxation_times = self.parameter_transform.normalized_to_physical(*parameters)
