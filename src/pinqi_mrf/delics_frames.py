@@ -90,6 +90,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         self,
         reference: DelicsRadialDataset[Literal[True]],
         folder: Path,
+        *,
+        image_size: int,
         n_timepoints: int = 352,
         n_coils: int = 8,
         noise: tuple[float, float] = (0.002, 0.006),
@@ -102,6 +104,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
             Radial dataset supplying the training partition, valid slices and reference maps.
         folder
             Directory of prepared subject HDF5 caches.
+        image_size
+            Expected square in-plane reconstruction size.
         n_timepoints
             Number of initial RF pulses retained in the simulated acquisition.
         n_coils
@@ -143,6 +147,11 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
                     frames = group['frames']
                     if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
                         raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
+                    if frames.shape[-2:] != (image_size, image_size):
+                        raise ValueError(
+                            f'Expected {image_size} x {image_size} frames: {case}, slice {slice_index}; '
+                            f'got {frames.shape[-2:]}.'
+                        )
                     for name, dtype in (
                         ('m0', np.complex64),
                         ('t1', np.float32),

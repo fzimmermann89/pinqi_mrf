@@ -27,7 +27,7 @@ from scipy import ndimage
 from pinqi_mrf.acquisition import AcquisitionData, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
 from pinqi_mrf.data import BatchType, DelicsRadialDataset, DelicsRadialReferenceBatch, ValidationLoaderType
-from pinqi_mrf.losses import has_ssim_window, ssim_loss
+from pinqi_mrf.losses import has_ssim_window, ssim_loss, ssim_window_shape
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -269,7 +269,10 @@ class BaseModule(pl.LightningModule):
         self.setup_acquisition()
 
     def on_validation_epoch_start(self) -> None:
-        """Select quarter, central and three-quarter slices from each DELICS subject."""
+        """Select quarter, central and three-quarter slices from each DELICS subject.
+
+        Figures are logged from rank zero only; exact slice selection assumes single-device validation.
+        """
         self.validation_metric_totals.clear()
         self.validation_step_outputs.clear()
         self.validation_image_batches.clear()
@@ -775,25 +778,36 @@ class BaseModule(pl.LightningModule):
         prediction_masked = metric_prediction_map[metric_mask]
         metric_mask_ssim = metric_mask[:, None]
         valid_ssim = has_ssim_window(metric_mask_ssim)
-        target_plot_range = torch.where(metric_mask_ssim, target_map.clamp(*display_range)[:, None], 0.0)
-        baseline_plot_range = torch.where(metric_mask_ssim, metric_baseline_map.clamp(*display_range)[:, None], 0.0)
-        prediction_plot_range = torch.where(metric_mask_ssim, metric_prediction_map.clamp(*display_range)[:, None], 0.0)
-        plot_data_range = torch.tensor(display_range[1] - display_range[0], dtype=target_map.dtype, device=self.device)
-        (ssim_plotrange,) = mr2.operators.functionals.SSIM(
-            target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
-        )(prediction_plot_range)
-        (baseline_ssim_plotrange,) = mr2.operators.functionals.SSIM(
-            target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
-        )(baseline_plot_range)
-        target_target_range = torch.where(metric_mask_ssim, target_map[:, None], 0.0)
-        baseline_target_range = torch.where(metric_mask_ssim, metric_baseline_map[:, None], 0.0)
-        prediction_target_range = torch.where(metric_mask_ssim, metric_prediction_map[:, None], 0.0)
-        target_data_range = (target_max - target_min).clamp_min(torch.finfo(target_map.dtype).eps)[:, None]
-        target_ssim = mr2.operators.functionals.SSIM(
-            target_target_range, metric_mask_ssim, data_range=target_data_range, reduction='volume'
-        )
-        (ssim,) = target_ssim(prediction_target_range)
-        (baseline_ssim,) = target_ssim(baseline_target_range)
+        ssim_count = int(valid_ssim.sum())
+        if ssim_count:
+            target_plot_range = torch.where(metric_mask_ssim, target_map.clamp(*display_range)[:, None], 0.0)
+            baseline_plot_range = torch.where(metric_mask_ssim, metric_baseline_map.clamp(*display_range)[:, None], 0.0)
+            prediction_plot_range = torch.where(
+                metric_mask_ssim, metric_prediction_map.clamp(*display_range)[:, None], 0.0
+            )
+            plot_data_range = torch.tensor(
+                display_range[1] - display_range[0], dtype=target_map.dtype, device=self.device
+            )
+            (ssim_plotrange,) = mr2.operators.functionals.SSIM(
+                target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
+            )(prediction_plot_range)
+            (baseline_ssim_plotrange,) = mr2.operators.functionals.SSIM(
+                target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
+            )(baseline_plot_range)
+            target_target_range = torch.where(metric_mask_ssim, target_map[:, None], 0.0)
+            baseline_target_range = torch.where(metric_mask_ssim, metric_baseline_map[:, None], 0.0)
+            prediction_target_range = torch.where(metric_mask_ssim, metric_prediction_map[:, None], 0.0)
+            target_data_range = (target_max - target_min).clamp_min(torch.finfo(target_map.dtype).eps)[:, None]
+            target_ssim = mr2.operators.functionals.SSIM(
+                target_target_range, metric_mask_ssim, data_range=target_data_range, reduction='volume'
+            )
+            (ssim,) = target_ssim(prediction_target_range)
+            (baseline_ssim,) = target_ssim(baseline_target_range)
+            ssim, baseline_ssim, ssim_plotrange, baseline_ssim_plotrange = (
+                score[valid_ssim].mean() for score in (ssim, baseline_ssim, ssim_plotrange, baseline_ssim_plotrange)
+            )
+        else:
+            ssim = baseline_ssim = ssim_plotrange = baseline_ssim_plotrange = target_map.new_full((), float('nan'))
         difference = torch.where(metric_mask, metric_prediction_map - target_map, 0.0).flatten(1)
         baseline_difference = torch.where(metric_mask, metric_baseline_map - target_map, 0.0).flatten(1)
         counts = metric_mask.flatten(1).sum(1)
@@ -817,11 +831,11 @@ class BaseModule(pl.LightningModule):
             prediction=prediction,
             rmse=torch.sqrt(torch.nn.functional.mse_loss(prediction_masked, target_masked)),
             baseline_rmse=torch.sqrt(torch.nn.functional.mse_loss(baseline_masked, target_masked)),
-            ssim_count=int(valid_ssim.sum()),
-            ssim=ssim[valid_ssim].mean(),
-            baseline_ssim=baseline_ssim[valid_ssim].mean(),
-            ssim_plotrange=ssim_plotrange[valid_ssim].mean(),
-            baseline_ssim_plotrange=baseline_ssim_plotrange[valid_ssim].mean(),
+            ssim_count=ssim_count,
+            ssim=ssim,
+            baseline_ssim=baseline_ssim,
+            ssim_plotrange=ssim_plotrange,
+            baseline_ssim_plotrange=baseline_ssim_plotrange,
         )
 
     def evaluate_parameter_validation(
@@ -948,7 +962,11 @@ class BaseModule(pl.LightningModule):
         reference_edges = torch.nn.functional.conv2d(reference[:, None].double(), kernel)
         error = torch.where(valid, predicted_edges - reference_edges, 0.0).flatten(1).norm(dim=1)
         norm = torch.where(valid, reference_edges, 0.0).flatten(1).norm(dim=1)
-        scores = error[norm > 0] / norm[norm > 0]
+        # Bound the residual from summing a zero-mean kernel in float64.
+        peak = torch.where(mask, reference.abs(), 0.0).flatten(1).amax(1).double()
+        roundoff = torch.finfo(kernel.dtype).eps * kernel.numel() * kernel.abs().sum()
+        scored = norm > roundoff * peak * valid.flatten(1).sum(1).double().sqrt()
+        scores = error[scored] / norm[scored]
         return scores.mean().to(reference.dtype), scores.numel()
 
     @staticmethod
@@ -997,7 +1015,10 @@ class BaseModule(pl.LightningModule):
     def _ssim_valid_window_fraction(mask: torch.Tensor) -> torch.Tensor:
         """Return the fraction of SSIM windows fully inside the metric mask."""
         mask_ssim = mask[:, None].float()
-        windows = sliding_window(mask_ssim, window_shape=(1, 7, 7), dim=(-3, -2, -1))
+        window = ssim_window_shape(mask_ssim)
+        if window is None:
+            return mask_ssim.new_zeros(())
+        windows = sliding_window(mask_ssim, window_shape=window, dim=(-3, -2, -1))
         valid_windows = ~torch.isclose(windows, torch.tensor(0, dtype=windows.dtype, device=windows.device)).any(
             (-3, -2, -1),
         )
