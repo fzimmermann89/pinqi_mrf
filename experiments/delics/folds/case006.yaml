@@ -1,0 +1,13 @@
+data:
+  train_case_ids:
+  - case000
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case007
+  - case008
+  - case009
+  val_case_ids:
+  - case006
