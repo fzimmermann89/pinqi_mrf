@@ -76,7 +76,7 @@ class SupervisedModule(BaseModule):
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Check provenance and scheduler compatibility when resuming supervised training."""
+        """Check provenance and optimizer settings when resuming supervised training."""
         if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
             data = self.trainer.datamodule
             if data is None or type(data).__qualname__ not in checkpoint:
@@ -85,7 +85,13 @@ class SupervisedModule(BaseModule):
                 raise ValueError('This older checkpoint has no DELICS dictionary checksum and cannot resume training.')
             hparams = checkpoint.get('hyper_parameters')
             hparams = hparams if isinstance(hparams, Mapping) else {}
-            for name, default in (('lr_schedule', 'onecycle'), ('adam_beta1', None)):
+            for name, default in (
+                ('lr_schedule', 'onecycle'),
+                ('adam_beta1', None),
+                ('lr', 3e-4),
+                ('scalar_lr_multiplier', 5.0),
+                ('weight_decay', 1e-3),
+            ):
                 if hparams.get(name, default) != self.hparams[name]:
                     raise ValueError(f'Cannot change {name} when resuming supervised training.')
         super().on_load_checkpoint(checkpoint)
@@ -242,6 +248,8 @@ class SupervisedModule(BaseModule):
             synthetic_loss, _components = self.supervised_parameter_loss(parameters, synthetic)
             loss = loss + self.hparams.brainweb_loss_weight * synthetic_loss
             self.log('train/brainweb_loss', synthetic_loss, on_epoch=True, batch_size=len(synthetic['mask']))
+        if not torch.isfinite(loss.detach()):
+            raise FloatingPointError('The supervised training loss is not finite. Check the inputs and loss weights.')
         self.log('train/loss', loss, on_epoch=True, prog_bar=True, batch_size=len(reference['mask']))
         return loss
 

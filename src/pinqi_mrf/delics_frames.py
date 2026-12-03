@@ -114,6 +114,8 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         """
         if image_size < 2:
             raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
+        if n_timepoints < 1:
+            raise ValueError('The frame prefix must contain at least one time point.')
         if not 0 <= noise[0] <= noise[1] <= torch.finfo(torch.float32).max:
             raise ValueError('Noise bounds must be ordered and within the non-negative float32 range.')
         self.files = reference.files
