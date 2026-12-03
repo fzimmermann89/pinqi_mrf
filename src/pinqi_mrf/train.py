@@ -102,6 +102,8 @@ class BaseModule(pl.LightningModule):
         use_image_net: bool = True,
         use_parameter_net: bool = True,
         use_dictionary_match: bool = True,
+        use_signal_feedback: bool = True,
+        share_parameter_net: bool = True,
         n_iterations: int = 4,
         use_ground_truth_csm: bool = False,  # noqa: ARG002
         csm_estimation_iterations: int = 10,  # noqa: ARG002
@@ -175,6 +177,8 @@ class BaseModule(pl.LightningModule):
             use_image_net=use_image_net,
             use_parameter_net=use_parameter_net,
             use_dictionary_match=use_dictionary_match,
+            use_signal_feedback=use_signal_feedback,
+            share_parameter_net=share_parameter_net,
         )
         self.pinqi_ema = copy.deepcopy(self.pinqi)
         self.pinqi_ema.requires_grad_(False)
@@ -342,14 +346,21 @@ class BaseModule(pl.LightningModule):
         self,
         coil_rhs: torch.Tensor,
         csm_initial: torch.Tensor | None = None,
+        *,
+        final_parameters_only: bool = False,
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], torch.Tensor]:
         """Apply the PINQI model."""
         if self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
         csm_initial = csm_initial if csm_initial is not None else self.estimate_initial_csm(coil_rhs)
-        if not self.training and self.hparams.ema_eval:
-            return self.pinqi_ema(coil_rhs, csm_initial, self.subspace_gram, weight_scale=self.subspace_gram_scale)
-        return self.pinqi(coil_rhs, csm_initial, self.subspace_gram, weight_scale=self.subspace_gram_scale)
+        model = self.pinqi_ema if not self.training and self.hparams.ema_eval else self.pinqi
+        return model(
+            coil_rhs,
+            csm_initial,
+            self.subspace_gram,
+            weight_scale=self.subspace_gram_scale,
+            final_parameters_only=final_parameters_only,
+        )
 
     def simulate_coil_rhs(self, batch: BatchType) -> tuple[torch.Tensor, torch.Tensor]:
         """Simulate compressed coilwise subspace RHS data from synthetic maps."""
@@ -499,7 +510,7 @@ class BaseModule(pl.LightningModule):
         csm_initial = self.estimate_initial_csm(coil_rhs)
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
         rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
-        _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial)
+        _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
         baseline_parameters = self.baseline(rhs, normal_op)
         return parameters[-1], baseline_parameters
 
