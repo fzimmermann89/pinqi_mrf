@@ -158,6 +158,7 @@ class BaseModule(pl.LightningModule):
             raise ValueError('t2_loss_weight must be positive.')
         self.save_hyperparameters(ignore=['signalmodel'])
         if reference_dictionary is not None:
+            self.hparams['reference_dictionary'] = str(reference_dictionary)
             signalmodel = ReleasedDelics(reference_dictionary)
         self.reference_dictionary_sha256 = (
             signalmodel.dictionary_sha256 if isinstance(signalmodel, ReleasedDelics) else None
@@ -452,7 +453,7 @@ class BaseModule(pl.LightningModule):
         """Supervise relaxation maps inside the reference-M0 mask and down-weight M0 outside it.
 
         The mask keeps tissue above 10% of its per-slice M0 P99. Magnitude-M0
-        MSE uses P90 scaling, weight 0.5 inside and 0.1 outside this mask;
+        MSE uses P90 scaling over scored tissue, weight 0.5 inside and 0.1 outside;
         the target outside the supplied tissue mask is zero.
         Physical L1 uses fixed scales of 3 s and 0.2 s. Optional final-map SSIM
         uses these same display windows; the pointwise physical loss is unclipped.
@@ -476,16 +477,11 @@ class BaseModule(pl.LightningModule):
         spatial_dims = tuple(range(1, parameter_mask.ndim))
         target_m0 = target_parameters[0].abs()
         target_m0 = torch.where(mask & torch.isfinite(target_m0), target_m0, 0.0)
-        m0_scale = (
-            torch.stack(
-                [
-                    torch.quantile(values[valid], 0.9) if valid.any() else values.new_tensor(1.0)
-                    for values, valid in zip(target_m0, target_m0 > 0, strict=True)
-                ]
-            )
-            .clamp_min(1e-8)
-            .detach()
-        )
+        scales = []
+        for values, scored in zip(target_m0, parameter_mask, strict=True):
+            support = scored if scored.any() else values > 0
+            scales.append(torch.quantile(values[support], 0.9) if support.any() else values.new_tensor(1.0))
+        m0_scale = torch.stack(scales).clamp_min(1e-8).detach()
         m0_scale = m0_scale.reshape(-1, *([1] * (mask.ndim - 1)))
         count = parameter_mask.flatten(1).sum(1).clamp_min(1)
         final_iteration = len(predictions) - 1

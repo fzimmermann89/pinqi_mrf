@@ -431,8 +431,8 @@ class BrainwebDataset(torch.utils.data.Dataset):
             or max(spatial_smooth_fraction, spatial_m0_smooth_range[1]) + spatial_noise_fraction >= 1
         ):
             raise ValueError('Spatial magnitude fractions must be non-negative and sum to less than one.')
-        if spatial_m0_degree_two_scale < 0:
-            raise ValueError('M0 harmonic scaling must be non-negative.')
+        if not 0 <= spatial_m0_degree_two_scale <= 100:
+            raise ValueError('M0 degree-two harmonic scaling must be between zero and 100.')
         if not 0 <= spatial_m0_radial_range[0] <= spatial_m0_radial_range[1] <= 1:
             raise ValueError('M0 radial brightening must use ordered fractions between zero and one.')
         if not 0 <= spatial_phase_max_rad <= math.tau:

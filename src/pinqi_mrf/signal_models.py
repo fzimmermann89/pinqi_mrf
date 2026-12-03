@@ -80,6 +80,11 @@ class SubspaceLookup(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
                     raise ValueError(f'n_timepoints must be between 1 and {signal.shape[0]}, got {n_timepoints}.')
                 signal = signal[:n_timepoints]
             dictionary = einops.rearrange(signal, 'time ... -> (...) time')
+            maximum = min(dictionary.shape)
+            if not 1 <= n_subspace_coefficients <= maximum:
+                raise ValueError(
+                    f'n_subspace_coefficients must be between 1 and {maximum}, got {n_subspace_coefficients}.'
+                )
             return mr2.operators.PCACompressionOp(dictionary, n_subspace_coefficients, centering=False)
 
         self.pca = create_subspace()

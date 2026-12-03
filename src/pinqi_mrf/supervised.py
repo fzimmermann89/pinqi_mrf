@@ -431,6 +431,12 @@ class SupervisedDataModule(DataModule):
             if {case for _path, case in dataset.files} != set(requested):
                 raise ValueError('A requested DELICS case is missing from the cache.')
         if self.frame_folder is not None:
+            model = self.trainer.lightning_module if self.trainer is not None else None
+            if isinstance(model, SupervisedModule) and self.frame_timepoints != model.signalmodel.n_timepoints:
+                raise ValueError(
+                    f'Frame cache prefix ({self.frame_timepoints}) must match the model signal prefix '
+                    f'({model.signalmodel.n_timepoints}).'
+                )
             self.delics_train_dataset = DelicsFrameDataset(
                 self.delics_train_dataset,
                 self.frame_folder,
