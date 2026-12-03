@@ -110,14 +110,14 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         n_coils
             Number of virtual coils stored in the prepared cache.
         noise
-            Uniform range for complex k-space noise RMS, after the cached signal scaling.
+            Uniform range within [0, 1] for complex k-space noise RMS after the cached signal scaling.
         """
         if image_size < 2:
             raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
         if n_timepoints < 1:
             raise ValueError('The frame prefix must contain at least one time point.')
-        if not 0 <= noise[0] <= noise[1] <= torch.finfo(torch.float32).max:
-            raise ValueError('Noise bounds must be ordered and within the non-negative float32 range.')
+        if not 0 <= noise[0] <= noise[1] <= 1:
+            raise ValueError('Frame noise RMS bounds must be ordered and within [0, 1] in scaled signal units.')
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder

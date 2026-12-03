@@ -110,6 +110,18 @@ class SupervisedModule(BaseModule):
         super().on_fit_start()
         self._setup_brainweb_coils()
 
+    def on_train_start(self) -> None:
+        """Check the restored scheduler against the resolved training budget."""
+        scheduler = self.lr_schedulers()
+        if not isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR):
+            return
+        steps = self.trainer.estimated_stepping_batches
+        if scheduler.total_steps != steps:
+            raise ValueError(
+                f'The OneCycle checkpoint uses {scheduler.total_steps} updates, '
+                f'but the current training configuration uses {steps}.'
+            )
+
     def on_validation_start(self) -> None:
         """Verify held-out caches and initialize physics for validation."""
         data = cast(SupervisedDataModule, self.trainer.datamodule)
@@ -121,7 +133,11 @@ class SupervisedModule(BaseModule):
     @torch.no_grad()
     def _setup_brainweb_coils(self) -> None:
         """Estimate Walsh maps once per training subject, one slice at a time."""
-        if not self.hparams.brainweb_delics_csms or self._brainweb_coils is not None:
+        if (
+            not self.hparams.brainweb_loss_weight
+            or not self.hparams.brainweb_delics_csms
+            or self._brainweb_coils is not None
+        ):
             return
         data = cast(SupervisedDataModule, getattr(self.trainer, 'datamodule', None))
         dataset = data.delics_train_dataset
@@ -225,7 +241,8 @@ class SupervisedModule(BaseModule):
         coefficients = coefficients.movedim(0, 1)
         (coil_coefficients,) = mr2.operators.SensitivityOp(batch['csm'][:, None])(coefficients)
         (rhs,) = self.subspace_gram(coil_coefficients)
-        rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1], source='brainweb'))
+        if batch['noise_std'].any():
+            rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1], source='brainweb'))
         return self.compress_coils(rhs, batch['csm'])
 
     def training_step(self, batch: SupervisedBatch, _batch_idx: int) -> torch.Tensor:
@@ -356,7 +373,7 @@ class SupervisedDataModule(DataModule):
         frame_coils
             Number of coils in the prepared frame cache.
         frame_noise
-            Uniform complex white k-space noise RMS range in scaled signal units.
+            Uniform complex white k-space noise RMS range within [0, 1] in scaled signal units.
         """
         if not train_case_ids or not val_case_ids:
             raise ValueError('Both DELICS case partitions must be nonempty.')
@@ -422,26 +439,26 @@ class SupervisedDataModule(DataModule):
 
     def setup(self, stage: str | None = None) -> None:
         """Verify resolved files are disjoint and construct only enabled datasets."""
-        _ = stage
         if self.delics_train_dataset is not None:
             return
-        delics_train = self.build_delics_dataset(
-            case_ids=self.train_case_ids, slice_trim=(0, 0), include_references=True
-        )
         delics_val = self.build_delics_dataset(
             case_ids=self.delics_val_case_ids, slice_trim=self.val_slice_trim, include_references=True
         )
         delics_val.delics_noise_std = self.val_noise_std
+        if {case for _path, case in delics_val.files} != set(self.delics_val_case_ids):
+            raise ValueError('A requested DELICS validation case is missing from the cache.')
+        if stage == 'validate' and not self.brainweb_loss_weight:
+            self.delics_val_dataset = delics_val
+            return
+        delics_train = self.build_delics_dataset(
+            case_ids=self.train_case_ids, slice_trim=(0, 0), include_references=True
+        )
+        if {case for _path, case in delics_train.files} != set(self.train_case_ids):
+            raise ValueError('A requested DELICS training case is missing from the cache.')
         train_files = {p.resolve() for p, _case in delics_train.files}
         val_files = {p.resolve() for p, _case in delics_val.files}
         if train_files & val_files:
             raise ValueError('DELICS partitions resolve to shared files.')
-        for dataset, requested in [
-            (delics_train, self.train_case_ids),
-            (delics_val, self.delics_val_case_ids),
-        ]:
-            if {case for _path, case in dataset.files} != set(requested):
-                raise ValueError('A requested DELICS case is missing from the cache.')
         prepared_train: DelicsRadialDataset[Literal[True]] | DelicsFrameDataset = delics_train
         if self.frame_folder is not None:
             model = self.trainer.lightning_module if self.trainer is not None else None

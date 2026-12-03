@@ -394,7 +394,9 @@ class BrainwebDataset(torch.utils.data.Dataset):
         noise: tuple[float, float] = (0.0, 0.05),
         t1_bounds: tuple[float, float] = (0.1, 4.0),
         t2_bounds: tuple[float, float] = (0.01, 2.5),
-        orientation: Sequence[Literal['axial', 'coronal', 'sagittal']] = ('axial',),
+        orientation: Literal['axial', 'coronal', 'sagittal'] | Sequence[Literal['axial', 'coronal', 'sagittal']] = (
+            'axial',
+        ),
         spatial_smooth_fraction: float = 0.4,
         spatial_m0_smooth_range: tuple[float, float] = (0.2, 0.8),
         spatial_m0_degree_two_scale: float = 2.0,
@@ -451,7 +453,7 @@ class BrainwebDataset(torch.utils.data.Dataset):
         self.global_m0_magnitude_range = global_m0_magnitude_range
         self.random = random
         self.folder = folder
-        self.orientation = tuple(orientation)
+        self.orientation = (orientation,) if isinstance(orientation, str) else tuple(orientation)
         self._build_phantom()
 
     def _build_phantom(self) -> None:
