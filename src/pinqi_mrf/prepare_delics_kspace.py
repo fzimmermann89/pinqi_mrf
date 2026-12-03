@@ -92,13 +92,13 @@ def create_mask(
 def estimate_csm(frames: torch.Tensor) -> tuple[np.ndarray, bool]:
     """Estimate initial CSMs from a time-weighted calibration image."""
     energy = frames.abs().square().sum(dim=(1, 2, 3)).sqrt()
-    if not torch.isfinite(energy).all() or energy.sum() <= 0:
+    weights = energy / energy.sum().clamp_min(1e-12)
+    calibration = (frames * weights[:, None, None, None]).sum(dim=0)
+    if not torch.isfinite(calibration).all() or not calibration.any():
         csm = torch.zeros(frames.shape[1], 1, *frames.shape[-2:], dtype=torch.complex64)
         csm[0] = torch.ones_like(csm[0])
         return csm.cpu().numpy().astype(np.complex64), False
 
-    weights = energy / energy.sum().clamp_min(1e-12)
-    calibration = (frames * weights[:, None, None, None]).sum(dim=0)
     csm_ok = True
     try:
         csm = mr2.algorithms.csm.inati(calibration[None, :, None], smoothing_width=31, extrapolate=True).squeeze(0)
