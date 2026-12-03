@@ -2,6 +2,8 @@
 
 PINQI for magnetic resonance fingerprinting experiments.
 
+[BrainWeb saturation-recovery comparison](docs/saturation_recovery.md): CG, MoDL and PINQI with dictionary or L-BFGS fitting.
+
 The [DELICS experiment](experiments/delics/README.md) contains the 320-spoke
 recipe, leave-one-subject-out splits and Slurm commands.
 
