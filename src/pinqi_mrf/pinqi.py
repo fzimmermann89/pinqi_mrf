@@ -389,7 +389,11 @@ class PINQI(torch.nn.Module):
                 # The first signal target comes from initialization, not from a parameter fit.
                 lambda_q = torch.zeros_like(lambda_q)
                 signal_target = images[-1]
-            images.extend(linear_solver(lambda_image, lambda_q, image_reg, signal_target, rhs))
+            images.extend(
+                linear_solver(
+                    lambda_image, lambda_q, image_reg, signal_target, rhs, initial_value=(images[-1].detach(),)
+                )
+            )
             if self.use_signal_feedback or not final_parameters_only or iteration == len(self.lambdas_raw) - 1:
                 if len(lambda_parameters) != self.config.n_parameter_priors:
                     raise RuntimeError('Number of parameter prior weights must match the parameter prior tuple.')
