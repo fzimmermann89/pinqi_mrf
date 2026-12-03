@@ -41,6 +41,8 @@ def evaluate(
     if checkpoint.name != 'last.ckpt':
         raise ValueError('Evaluate the last checkpoint rather than a checkpoint ranked on the held-out subject.')
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+    if not any(key.startswith('pinqi_ema.') for key in state['state_dict']):
+        raise ValueError(f'{case}: the checkpoint does not contain saved EMA weights.')
     split = state['datamodule_hyper_parameters']
     if list(split['val_case_ids']) != [case] or case in split['train_case_ids']:
         raise ValueError(f'The checkpoint did not hold out {case}.')
@@ -56,7 +58,12 @@ def evaluate(
     torch.set_float32_matmul_precision('high')
     model = (
         SupervisedModule.load_from_checkpoint(
-            checkpoint, map_location='cpu', weights_only=False, reference_dictionary=dictionary, initial_checkpoint=None
+            checkpoint,
+            map_location='cpu',
+            weights_only=False,
+            strict=True,
+            reference_dictionary=dictionary,
+            initial_checkpoint=None,
         )
         .cuda()
         .eval()
