@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import wandb
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.rank_zero import rank_zero_warn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
@@ -65,13 +66,13 @@ class RelaxationTimeValidationResult:
     baseline_ssim_plotrange: torch.Tensor
 
     def export_scores(self, *, baseline: bool = False) -> dict[str, float]:
-        """Return slice scores, using NaN only for metrics with no valid window."""
-        mae = float(self.baseline_mae if baseline else self.mae)
+        """Return slice scores, using NaN for metrics with no scored voxels or windows."""
+        mae = float(self.baseline_mae if baseline else self.mae) if self.scored_count else math.nan
         ssim = float(self.baseline_ssim if baseline else self.ssim) if self.ssim_count else math.nan
         hfen_count = self.baseline_hfen_count if baseline else self.hfen_count
         hfen = float(self.baseline_hfen if baseline else self.hfen) if hfen_count else math.nan
         if (
-            not math.isfinite(mae)
+            (self.scored_count and not math.isfinite(mae))
             or (self.ssim_count and not math.isfinite(ssim))
             or (hfen_count and not math.isfinite(hfen))
         ):
@@ -737,7 +738,10 @@ class BaseModule(pl.LightningModule):
                 )
         self.validation_metric_totals.clear()
 
-        if not self.trainer.is_global_zero or not self.validation_step_outputs:
+        if not self.trainer.is_global_zero or not isinstance(self.logger, WandbLogger):
+            self.validation_step_outputs.clear()
+            return
+        if not self.validation_step_outputs:
             return
         for loader_id, batches in self.validation_step_outputs.items():
             outputs = ValidationFigureData(

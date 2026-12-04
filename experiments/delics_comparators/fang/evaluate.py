@@ -34,7 +34,6 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
     """
     case = f'case{index:03d}'
     output = root / case
-    output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(3)
     torch.set_float32_matmul_precision('high')
     model = FangModule.load_from_checkpoint(checkpoint, map_location='cpu', weights_only=False).cuda().eval()
@@ -57,6 +56,7 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
     check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
+    output.mkdir(parents=True, exist_ok=False)
     rows = []
     maps: dict[str, list[np.ndarray]] = {'t1': [], 't2': []}
     seconds = []

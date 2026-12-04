@@ -30,7 +30,8 @@ def canonical_cg(model: DiphModule, kspace: torch.Tensor) -> ParameterTuple:
         traj=acquisition.trajectory,
     )
     coil_rhs = model.build_coil_rhs(kspace, acquisition, temporal_basis(model), nufft)
-    rhs, normal_op = PINQI.get_normal_equations(coil_rhs, model.estimate_initial_csm(coil_rhs), model.subspace_gram)
+    coil_rhs, csm = model.compress_coils(coil_rhs, model.estimate_initial_csm(coil_rhs))
+    rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm, model.subspace_gram)
     return model.baseline(*PINQI.scale_linear_system(rhs, normal_op, model.subspace_gram_scale))
 
 
@@ -82,6 +83,7 @@ def evaluate(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
     check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
+    output.mkdir(parents=True, exist_ok=False)
     generator = torch.Generator(model.device)
     rows, maps, seconds = [], [], []
     for item in dataset:
@@ -117,7 +119,6 @@ def evaluate(
                 }
                 rows.append(row)
         maps.append([value.squeeze().cpu().numpy() for value in (diph[0], *diph_times, mask)])
-    output.mkdir(parents=True, exist_ok=False)
     with (output / 'metrics.csv').open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()

@@ -163,7 +163,8 @@ def main() -> None:
 
             # Control only, outside the timing: the existing CG + dictionary baseline on the same input.
             with torch.no_grad():
-                rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm, module.subspace_gram)
+                compressed_rhs, compressed_csm = module.compress_coils(coil_rhs, csm)
+                rhs, normal_op = PINQI.get_normal_equations(compressed_rhs, compressed_csm, module.subspace_gram)
                 cg = module.baseline(*PINQI.scale_linear_system(rhs, normal_op, module.subspace_gram_scale))
                 cg_times = module.parameter_transform.normalized_to_physical(cg[1], cg[2])
             for parameter, (name, display) in enumerate((('t1', T1_DISPLAY_RANGE), ('t2', T2_DISPLAY_RANGE))):

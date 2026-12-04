@@ -89,7 +89,7 @@ def evaluate(
                 model.basis,  # type: ignore[arg-type]
                 model.operators['frame_fourier'],  # type: ignore[arg-type]
             )
-            csm = control.estimate_initial_csm(coil_rhs)
+            coil_rhs, csm = control.compress_coils(coil_rhs, control.estimate_initial_csm(coil_rhs))
             rhs, normal = PINQI.get_normal_equations(coil_rhs, csm, control.subspace_gram)  # type: ignore[arg-type]
             cg = control.baseline(*PINQI.scale_linear_system(rhs, normal, control.subspace_gram_scale))
             references = [batch[f'reference_{name}'][:, None, None] for name in ('t1', 't2', 'm0')]

@@ -413,7 +413,8 @@ class PGDNetModule(SupervisedModule):
         basis = basis.reshape(-1, basis.shape[-1])
         acquisition = self.acquisition.to(self.device)
         coil_rhs = self.build_coil_rhs(kspace, acquisition, basis, self.encoding[0], coilwise=len(kspace) > 1)
-        rhs, normal_op = PINQI.get_normal_equations(coil_rhs, self.estimate_initial_csm(coil_rhs), self.subspace_gram)
+        coil_rhs, csm = self.compress_coils(coil_rhs, self.estimate_initial_csm(coil_rhs))
+        rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm, self.subspace_gram)
         return self.baseline(*PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale))
 
     def reconstruct_full_kspace(self, kspace: torch.Tensor) -> tuple[ParameterTuple, ParameterTuple]:

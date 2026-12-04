@@ -185,6 +185,8 @@ class FangModule(pl.LightningModule):
     def on_fit_start(self) -> None:
         """Check the radial caches before training."""
         data = cast(Any, self.trainer).datamodule
+        if data.frame_folder is None:
+            raise ValueError('Fang training requires data.frame_folder.')
         check_cache_dictionaries(data.delics_train_dataset.files, self.reference_dictionary_sha256)
 
     def on_validation_start(self) -> None:
