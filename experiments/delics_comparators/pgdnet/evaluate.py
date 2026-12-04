@@ -43,7 +43,6 @@ def evaluate(
     slice_trim
         Number of inferior and superior slices to omit.
     """
-    output.mkdir(parents=True, exist_ok=False)
     torch.set_float32_matmul_precision('high')
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
     split = state['datamodule_hyper_parameters']
@@ -59,6 +58,7 @@ def evaluate(
     check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     rows = []
     seconds = 0.0
+    output.mkdir(parents=True, exist_ok=False)
     with h5py.File(output / 'maps.h5', 'w') as maps:
         for item in map(dataset.__getitem__, range(len(dataset))):
             batch = {key: torch.as_tensor(value)[None].cuda() for key, value in item.items()}

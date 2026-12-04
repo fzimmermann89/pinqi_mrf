@@ -418,7 +418,7 @@ class SuperMRFModule(BaseModule):
         self.log('train/loss', loss, on_epoch=True, prog_bar=True, batch_size=len(mask))
         return loss
 
-    def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int, dataloader_idx: int) -> None:
+    def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, _batch_idx: int, dataloader_idx: int) -> None:
         """Log unclipped validation metrics of the comparator alone, for monitoring."""
         m0, t1, t2 = (parameter[:, None, None] for parameter in self(batch['kspace']))
         parameters = (m0, *self.parameter_transform.physical_to_normalized(t1, t2))
@@ -433,9 +433,7 @@ class SuperMRFModule(BaseModule):
             reference_m0,
         )
         prefix = f'val_{dataloader_idx}'
-        self.log_scored_slice_metrics(prefix, result)
-        if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
-            self._store_validation_images(prefix, result, mask, reference_m0, m0, m0, batch_idx=batch_idx)
+        self.log_scored_slice_metrics(prefix, result, include_baseline=False)
 
     def optimizer_step(
         self,

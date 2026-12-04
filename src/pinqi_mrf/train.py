@@ -940,7 +940,9 @@ class BaseModule(pl.LightningModule):
             f'{prefix}/ssim_t2_baseline_plotrange': result.t2.baseline_ssim_plotrange,
         }
 
-    def log_scored_slice_metrics(self, prefix: str, result: ParameterValidationResult) -> None:
+    def log_scored_slice_metrics(
+        self, prefix: str, result: ParameterValidationResult, *, include_baseline: bool = True
+    ) -> None:
         """Aggregate errors using only the voxels or slices scored by each metric."""
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
             for metric, suffix, score, count in (
@@ -949,6 +951,8 @@ class BaseModule(pl.LightningModule):
                 ('nrmse', '', scores.nrmse, scores.scored_count),
                 ('nrmse', '_baseline', scores.baseline_nrmse, scores.scored_count),
             ):
+                if suffix.startswith('_baseline') and not include_baseline:
+                    continue
                 # Lightning reduces the weighted sum and count across ranks.
                 self.log(
                     f'{prefix}/{metric}_{name}{suffix}',
@@ -968,6 +972,8 @@ class BaseModule(pl.LightningModule):
                 ('ssim', '_plotrange', scores.ssim_plotrange, scores.ssim_count),
                 ('ssim', '_baseline_plotrange', scores.baseline_ssim_plotrange, scores.ssim_count),
             ):
+                if suffix.startswith('_baseline') and not include_baseline:
+                    continue
                 count = torch.as_tensor(count, device=score.device)
                 key = f'{prefix}/{metric}_{name}{suffix}'
                 totals = torch.stack((torch.where(count > 0, score, 0) * count, count)).detach()
