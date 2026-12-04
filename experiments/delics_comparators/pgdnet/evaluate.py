@@ -8,7 +8,6 @@ control and is not part of the reported PGD-Net time.
 import argparse
 import csv
 import json
-import math
 import time
 from pathlib import Path
 
@@ -44,7 +43,7 @@ def evaluate(
     slice_trim
         Number of inferior and superior slices to omit.
     """
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=False)
     torch.set_float32_matmul_precision('high')
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
     split = state['datamodule_hyper_parameters']
@@ -86,12 +85,8 @@ def evaluate(
                             'slice': int(item['slice_index']),
                             'parameter': name,
                             'method': method,
-                            'ssim': float(getattr(scores, prefix + 'ssim')),
-                            'hfen': float(getattr(scores, prefix + 'hfen')),
-                            'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
+                            **scores.export_scores(baseline=bool(prefix)),
                         }
-                        if not all(math.isfinite(row[key]) for key in ('ssim', 'mae_ms')):  # type: ignore[arg-type]
-                            raise ValueError(f'Nonfinite score: {row}')
                         rows.append(row)
             group = maps.create_group(f'z{int(item["slice_index"]):03d}')
             group['mask'] = mask[0].cpu().numpy()

@@ -64,6 +64,20 @@ class RelaxationTimeValidationResult:
     ssim_plotrange: torch.Tensor
     baseline_ssim_plotrange: torch.Tensor
 
+    def export_scores(self, *, baseline: bool = False) -> dict[str, float]:
+        """Return slice scores, using NaN only for metrics with no valid window."""
+        mae = float(self.baseline_mae if baseline else self.mae)
+        ssim = float(self.baseline_ssim if baseline else self.ssim) if self.ssim_count else math.nan
+        hfen_count = self.baseline_hfen_count if baseline else self.hfen_count
+        hfen = float(self.baseline_hfen if baseline else self.hfen) if hfen_count else math.nan
+        if (
+            not math.isfinite(mae)
+            or (self.ssim_count and not math.isfinite(ssim))
+            or (hfen_count and not math.isfinite(hfen))
+        ):
+            raise ValueError(f'Nonfinite scored metric: MAE={mae}, SSIM={ssim}, HFEN={hfen}.')
+        return {'ssim': ssim, 'hfen': hfen, 'mae_ms': 1000 * mae}
+
 
 @dataclass
 class ParameterValidationResult:

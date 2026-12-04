@@ -146,7 +146,7 @@ def main() -> None:
         regularization = tuned['regularization']
     module.setup_acquisition()
     rows, seconds = [], torch.zeros(2, dtype=torch.float64)
-    with h5py.File(args.output / 'maps.h5', 'w') as maps_file:
+    with h5py.File(args.output / 'maps.h5', 'x') as maps_file:
         for index in range(len(dataset)):
             batch, mask = load(index)
             case = dataset.files[int(batch['case_id'])][1]
@@ -171,18 +171,13 @@ def main() -> None:
                     batch[f'reference_{name}'][:, None, None], cg_times[parameter], maps[..., parameter], mask, display
                 )
                 for method, prefix in (('cg', 'baseline_'), ('hydra', '')):
-                    ssim, hfen, mae = (float(getattr(result, prefix + key)) for key in ('ssim', 'hfen', 'mae'))
-                    if not all(map(math.isfinite, (ssim, mae))):
-                        raise ValueError(f'Non-finite {method} {name} metric for {case}, slice {z}.')
                     rows.append(
                         {
                             'case': case,
                             'slice': z,
                             'parameter': name,
                             'method': method,
-                            'ssim': ssim,
-                            'hfen': hfen,
-                            'mae_ms': 1000 * mae,
+                            **result.export_scores(baseline=bool(prefix)),
                         }
                     )
                 maps_file.create_dataset(

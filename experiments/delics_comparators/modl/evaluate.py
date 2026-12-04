@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import math
 import time
 from pathlib import Path
 
@@ -73,7 +72,7 @@ def evaluate(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
     check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=False)
     rows, seconds = [], []
     with h5py.File(output / 'maps.h5', 'w') as maps, torch.no_grad():
         for item in dataset:
@@ -109,12 +108,8 @@ def evaluate(
                         'slice': index,
                         'parameter': name,
                         'method': method,
-                        'ssim': float(getattr(scores, prefix + 'ssim')),
-                        'hfen': float(getattr(scores, prefix + 'hfen')),
-                        'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
+                        **scores.export_scores(baseline=bool(prefix)),
                     }
-                    if not all(math.isfinite(row[key]) for key in ('ssim', 'mae_ms')):
-                        raise ValueError(f'Nonfinite score: {row}')
                     rows.append(row)
             group = maps.create_group(f'z{index:03d}')
             group['mask'] = mask[0].cpu().numpy()

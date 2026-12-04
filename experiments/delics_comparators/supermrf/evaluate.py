@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import math
 import time
 from pathlib import Path
 from typing import Literal
@@ -44,7 +43,7 @@ def evaluate(
     train_cases = state['datamodule_hyper_parameters']['train_case_ids']
     if case in train_cases:
         raise ValueError(f'{case} is a training subject of {checkpoint}.')
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=False)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = SuperMRFModule.load_from_checkpoint(checkpoint, map_location='cpu', weights_only=False).to(device).eval()
     dataset: DelicsRadialDataset[Literal[True]] = DelicsRadialDataset(
@@ -81,9 +80,7 @@ def evaluate(
                 scores = model._evaluate_relaxation_time_validation(
                     reference[:, None, None], prediction, prediction, mask, display_range
                 )
-                values = {'ssim': float(scores.ssim), 'hfen': float(scores.hfen), 'mae_ms': 1000 * float(scores.mae)}
-                if not all(math.isfinite(values[key]) for key in ('ssim', 'mae_ms')):
-                    raise ValueError(f'Non-finite metric for {case}, slice {index}.')
+                values = scores.export_scores()
                 rows.append({'case': case, 'slice': index, 'parameter': name, 'method': 'supermrf', **values})
     with (output / 'metrics.csv').open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -101,7 +98,7 @@ def evaluate(
         'inference_relaxation_bounds_seconds': model.hparams.relaxation_bounds,
         'clip_metrics_to_target_range': False,
         # The first slice includes NUFFT plan creation and is excluded.
-        'seconds_per_slice': sum(seconds[1:]) / max(len(seconds) - 1, 1),
+        'seconds_per_slice': sum(seconds[1:]) / (len(seconds) - 1) if len(seconds) > 1 else None,
         'device': str(device),
     }
     (output / 'metadata.json').write_text(json.dumps(metadata, indent=2))

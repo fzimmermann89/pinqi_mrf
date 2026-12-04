@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import math
 import time
 from pathlib import Path
 
@@ -114,15 +113,11 @@ def evaluate(
                     'slice': z,
                     'parameter': name,
                     'method': method,
-                    'ssim': float(getattr(scores, prefix + 'ssim')),
-                    'hfen': float(getattr(scores, prefix + 'hfen')),
-                    'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
+                    **scores.export_scores(baseline=bool(prefix)),
                 }
-                if not all(math.isfinite(row[key]) for key in ('ssim', 'mae_ms')):
-                    raise ValueError(f'Nonfinite metric: {row}')
                 rows.append(row)
         maps.append([value.squeeze().cpu().numpy() for value in (diph[0], *diph_times, mask)])
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=False)
     with (output / 'metrics.csv').open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()

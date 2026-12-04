@@ -74,7 +74,7 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
     with h5py.File(temporary, 'w') as target:
         target.create_dataset('coefficients', data=np.stack(coefficients), compression='lzf', shuffle=True)
         target.create_dataset('slice_index', data=np.array(slices))
-        target.create_dataset('basis', data=basis.cpu().numpy())
+        target.create_dataset('basis', data=basis.cpu().resolve_conj().numpy())
         target.attrs.update(source, frames_file=str(frames_path))
     temporary.replace(output)
 

@@ -168,6 +168,20 @@ class FangModule(pl.LightningModule):
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
 
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Record the dictionary that produced the checkpointed basis."""
+        checkpoint['reference_dictionary_sha256'] = self.reference_dictionary_sha256
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Reject a dictionary change before restoring the saved basis."""
+        if 'reference_dictionary_sha256' in checkpoint:
+            if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
+                raise ValueError('The Fang checkpoint uses a different DELICS dictionary.')
+        else:
+            basis = checkpoint['state_dict']['basis'].to(self.basis)
+            if basis.shape != self.basis.shape or not torch.allclose(basis, self.basis, atol=1e-5):
+                raise ValueError('The Fang checkpoint uses a different temporal basis.')
+
     def on_fit_start(self) -> None:
         """Check the radial caches before training."""
         data = cast(Any, self.trainer).datamodule

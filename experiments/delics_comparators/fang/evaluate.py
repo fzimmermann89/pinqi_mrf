@@ -34,7 +34,7 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
     """
     case = f'case{index:03d}'
     output = root / case
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(3)
     torch.set_float32_matmul_precision('high')
     model = FangModule.load_from_checkpoint(checkpoint, map_location='cpu', weights_only=False).cuda().eval()
@@ -73,9 +73,7 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
         )
         for name, values, display in zip(('t1', 't2'), prediction.unbind(1), ((0, 2), (0, 0.2)), strict=True):
             scores = model.relaxation_metrics(batch[f'reference_{name}'], values, mask, display)
-            metrics = {'ssim': float(scores.ssim), 'hfen': float(scores.hfen), 'mae_ms': 1000 * float(scores.mae)}
-            if not np.isfinite([metrics['ssim'], metrics['mae_ms']]).all():
-                raise ValueError(f'Non-finite metric for {case}, slice {int(item["slice_index"])}: {metrics}')
+            metrics = scores.export_scores()
             rows.append(
                 {'case': case, 'slice': int(item['slice_index']), 'parameter': name, 'method': 'fang', **metrics}
             )
