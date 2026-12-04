@@ -17,7 +17,7 @@ from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from mr2.utils.filters import uniform_filter
 
-from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.data import DelicsRadialReferenceBatch, check_cache_dictionaries
 from pinqi_mrf.train import BaseModule
 
 
@@ -161,9 +161,10 @@ class SuperMRFModule(BaseModule):
         data = cast(Any, self.trainer).datamodule
         if getattr(data, 'brainweb_loss_weight', 0):
             raise ValueError('SuperMRF is trained on DELICS only; set brainweb_loss_weight to 0.')
+        dataset = data.delics_train_dataset
+        check_cache_dictionaries(dataset.files, self.reference_dictionary_sha256)
         if torch.isfinite(self.scales).all():
             return
-        dataset = data.delics_train_dataset
         values: list[list[torch.Tensor]] = [[], [], []]
         for file_index, (path, _case) in enumerate(dataset.files):
             slices = sorted(slice_index for file, slice_index in dataset.samples if file == file_index)
@@ -180,7 +181,9 @@ class SuperMRFModule(BaseModule):
         self.scales.copy_(torch.tensor(scales, dtype=torch.float32))
 
     def on_validation_start(self) -> None:
-        """Skip the Toeplitz setup of the base class."""
+        """Check the radial caches without initializing Toeplitz operators."""
+        data = cast(Any, self.trainer).datamodule
+        check_cache_dictionaries(data.delics_val_dataset.files, self.reference_dictionary_sha256)
 
     def encoding(
         self,
@@ -430,18 +433,9 @@ class SuperMRFModule(BaseModule):
             reference_m0,
         )
         prefix = f'val_{dataloader_idx}'
-        for name, scores in (('t1', result.t1), ('t2', result.t2)):
-            for metric, suffix, value, count in (
-                ('hfen', '', scores.hfen, scores.hfen_count),
-                ('ssim', '', scores.ssim, scores.ssim_count),
-                ('ssim', '_plotrange', scores.ssim_plotrange, scores.ssim_count),
-            ):
-                mass = value.new_tensor(count)
-                key = f'{prefix}/{metric}_{name}{suffix}'
-                totals = torch.stack((torch.where(mass > 0, value, 0) * mass, mass)).detach()
-                self.validation_metric_totals.setdefault(key, torch.zeros_like(totals)).add_(totals)
+        self.log_scored_slice_metrics(prefix, result)
         if batch_idx in self.validation_image_batches.get(prefix, set()) and self.trainer.is_global_zero:
-            self._store_validation_images(prefix, result, mask, reference_m0, m0, m0)
+            self._store_validation_images(prefix, result, mask, reference_m0, m0, m0, batch_idx=batch_idx)
 
     def optimizer_step(
         self,

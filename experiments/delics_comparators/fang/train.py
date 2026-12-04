@@ -1,5 +1,9 @@
 """Train the Fang SCQ_S comparator: `python train.py fit -c LOO320-case000.yaml`."""
 
+import os
+
+os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
+
 import torch
 from fang import FangModule
 from lightning.pytorch.cli import LightningCLI

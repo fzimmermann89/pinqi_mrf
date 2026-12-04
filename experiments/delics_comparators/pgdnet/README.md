@@ -35,7 +35,7 @@ Eq. 4, for `T = 5` stages starting at `x = 0`:
 | `PGDNET320-case000.yaml` | Fold with case000 held out |
 
 `PGDNetModule` subclasses `pinqi_mrf.supervised.SupervisedModule` of the experiment snapshot
-(`experiments/20261123-x3-loo-320/source`) for the datasets, folds, signal model, sensitivity
+(`experiments/delics`) for the datasets, folds, signal model, sensitivity
 estimation, masks and metrics. No shared source file is changed. The other nine folds only differ in
 `train_case_ids` and `val_case_ids`.
 

@@ -17,6 +17,7 @@ import torch
 
 from pinqi_mrf.acquisition import RADIAL_GOLDEN_ANGLE, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
+from pinqi_mrf.data import check_cache_dictionaries
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -184,11 +185,11 @@ class MoDLModule(pl.LightningModule):
         """
         super().__init__()
         self.save_hyperparameters()
+        signal = ReleasedDelics(reference_dictionary) if reference_dictionary else mr2.operators.models.NeuroMRF()
+        self.reference_dictionary_sha256 = signal.dictionary_sha256 if isinstance(signal, ReleasedDelics) else None
         self.parameter_transform = LogRelaxationTransform(bounds=relaxation_bounds)
         self.signalmodel = SubspaceLookup(
-            signalmodel=ReleasedDelics(reference_dictionary)
-            if reference_dictionary
-            else mr2.operators.models.NeuroMRF(),
+            signalmodel=signal,
             n_subspace_coefficients=n_subspace_coefficients,
             parameter_transform=self.parameter_transform,
             parameter_ranges=parameter_ranges,
@@ -245,15 +246,28 @@ class MoDLModule(pl.LightningModule):
 
     def on_fit_start(self) -> None:
         """Create the encoding and load single-iteration weights of the same fold."""
-        self.setup_acquisition()
+        data = self.trainer.datamodule  # type: ignore[attr-defined]
+        check_cache_dictionaries(data.delics_train_dataset.files, self.reference_dictionary_sha256)
         path = self.hparams.initial_checkpoint
-        if path is None or self.trainer.ckpt_path is not None:
-            return
-        checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-        stored = checkpoint['datamodule_hyper_parameters']['train_case_ids']
-        if sorted(stored) != sorted(self.trainer.datamodule.train_case_ids):  # type: ignore[attr-defined]
-            raise ValueError('initial_checkpoint was trained on a different fold.')
-        self.load_state_dict(checkpoint['state_dict'])
+        if path is not None and self.trainer.ckpt_path is None:
+            checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+            split = checkpoint['datamodule_hyper_parameters']
+            if set(split['train_case_ids']) != set(data.train_case_ids) or set(split['val_case_ids']) != set(
+                data.delics_val_case_ids
+            ):
+                raise ValueError('initial_checkpoint was trained on a different fold.')
+            for name in ('relaxation_bounds', 'parameter_ranges'):
+                if tuple(map(tuple, checkpoint['hyper_parameters'][name])) != tuple(map(tuple, self.hparams[name])):
+                    raise ValueError(f'initial_checkpoint uses different {name}.')
+            state = checkpoint['state_dict']
+            for name, value in self.signalmodel.pca.state_dict().items():
+                saved = state[f'signalmodel.pca.{name}'].to(value)
+                if saved.shape != value.shape or not torch.allclose(saved, value, atol=1e-5):
+                    raise ValueError('initial_checkpoint uses a different temporal basis.')
+            self.modl.load_state_dict(
+                {name.removeprefix('modl.'): value for name, value in state.items() if name.startswith('modl.')}
+            )
+        self.setup_acquisition()
 
     @torch.no_grad()
     def estimate_csm(self, coil_adjoint: torch.Tensor) -> torch.Tensor:

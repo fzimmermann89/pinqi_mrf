@@ -35,11 +35,11 @@ HYDRA=experiments/delics_comparators/hydra   # this directory
 CONFIG=$HYDRA/LOO320-case000.yaml
 
 # 1. Once for all folds: train the mapper on about 240,000 simulated fingerprints for 50 epochs.
-.venv-mr2/bin/python $HYDRA/train.py --config $CONFIG --run_name HYDRA-mapper-320
+.venv/bin/python $HYDRA/train.py --config $CONFIG --run_name HYDRA-mapper-320
 # 2. Per fold: select lambda on the nine training subjects, then evaluate the held-out subject.
-.venv-mr2/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
+.venv/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
     --output results/hydra/case000 --tune
-.venv-mr2/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
+.venv/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
     --output results/hydra/case000
 ```
 
@@ -146,9 +146,8 @@ the checkpoint rule and differs in loss, batch size and learning rate:
    (`ReleasedDelics`, first 320 echoes) on a 10 ms grid for T1 in 20–5000 ms and T2 in 10–4000 ms
    within the table range, plus the same grid shifted by 5 ms, omitting T2 > T1. The original grids
    start at 1 ms and 5 ms and are simulated by EPG for a 1000-frame FISP train.
-   As in the released training script, the validation set is the last fraction of the
-   concatenated grids. It is skewed toward long T1 and is used only to select the mapper
-   checkpoint. Use a new run name for each mapper training run.
+   A seeded random split across both grids covers the relaxation range during validation.
+   Validation selects the mapper checkpoint. Use a new run name for each mapper training run.
 6. **Background.** The script zeroes signatures below an absolute energy threshold. All voxels are
    mapped here and the existing metric mask selects tissue.
 7. **One mapper for all folds.** It sees no subject data. Only λ is fold-specific.

@@ -1,5 +1,5 @@
 # Subspace MoDL, fold with case000 held out. Folds, caches and dictionary follow
-# experiments/20261123-x3-loo-320/LOO320-case000.yaml; the recipe follows MoDL.
+# experiments/delics/folds/case000.yaml; the recipe follows MoDL.
 seed_everything: 42
 data:
   folder: data/delics/radial

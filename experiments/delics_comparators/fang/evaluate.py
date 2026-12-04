@@ -10,10 +10,8 @@ import numpy as np
 import torch
 from fang import FangModule
 
-from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
 from pinqi_mrf.train import BaseModule
-
-FOLDER = Path('/scratch2/fast/zimmer08/delics/full3d-rerun-20261120/training-x3-20261122/radial')
 
 
 def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: float, slice_trim: tuple[int, int]) -> None:
@@ -58,6 +56,7 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
+    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     rows = []
     maps: dict[str, list[np.ndarray]] = {'t1': [], 't2': []}
     seconds = []
@@ -98,7 +97,7 @@ if __name__ == '__main__':
     parser.add_argument('index', type=int)
     parser.add_argument('root', type=Path)
     parser.add_argument('checkpoint', type=Path)
-    parser.add_argument('--folder', type=Path, default=FOLDER)
+    parser.add_argument('--folder', type=Path, required=True)
     parser.add_argument('--noise', type=float, default=0.008)
     parser.add_argument('--slice-trim', type=int, nargs=2, default=(7, 3))
     args = parser.parse_args()

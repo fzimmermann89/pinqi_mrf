@@ -68,8 +68,7 @@ def main() -> None:
     pl.seed_everything(config['seed_everything'])
     torch.set_float32_matmul_precision('high')
 
-    # As in the released script: the training grid, then the half-step validation grid, with the last
-    # fraction of the concatenation held out for checkpoint selection.
+    # Simulate both grids from the released recipe before splitting the mapper inputs.
     delics = ReleasedDelics(Path(model['reference_dictionary']))
     grids = [
         simulate_dictionary(delics, model['relaxation_bounds'], model['n_timepoints'], recipe['grid_step_ms'], offset)
@@ -83,6 +82,7 @@ def main() -> None:
         lr_decay_epochs=recipe['lr_decay_epochs'],
         kernel_weight_decay=recipe['kernel_weight_decay'],
         head_max_norm=recipe['head_max_norm'],
+        dictionary_sha256=delics.dictionary_sha256,
     )
     imaginary_fraction, reference_correlation = mapper.set_phase_reference(dictionary)
     if not math.isfinite(reference_correlation) or reference_correlation < 1e-6:
@@ -96,8 +96,9 @@ def main() -> None:
 
     n_train = round((1 - recipe['validation_fraction']) * len(labels))
     dataset = torch.utils.data.TensorDataset(dictionary, labels)
-    train = torch.utils.data.Subset(dataset, range(n_train))
-    validation = torch.utils.data.Subset(dataset, range(n_train, len(labels)))
+    train, validation = torch.utils.data.random_split(
+        dataset, [n_train, len(labels) - n_train], generator=torch.Generator().manual_seed(config['seed_everything'])
+    )
     run_dir = args.checkpoint_dir / args.run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     trainer = pl.Trainer(
@@ -109,7 +110,7 @@ def main() -> None:
         logger=WandbLogger(project='pinqi-mrf', name=args.run_name, save_dir='logs', log_model=False),
         callbacks=[
             LearningRateMonitor(logging_interval='epoch'),
-            ModelCheckpoint(dirpath=run_dir, filename='best', monitor='val/loss', mode='min', save_last=True),
+            ModelCheckpoint(dirpath=str(run_dir), filename='best', monitor='val/loss', mode='min', save_last=True),
         ],
     )
     trainer.logger.log_hyperparams({'config': config, **diagnostics})

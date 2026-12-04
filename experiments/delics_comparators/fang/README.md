@@ -117,10 +117,10 @@ From the repository root on a CUDA node, with the caches staged as in `train.slu
 export PYTHONPATH=$PWD/src HDF5_USE_FILE_LOCKING=FALSE
 FANG=experiments/delics_comparators/fang
 
-.venv-mr2/bin/python -u $FANG/train.py fit -c $FANG/LOO320-case000.yaml \
+.venv/bin/python -u $FANG/train.py fit -c $FANG/LOO320-case000.yaml \
     --data.folder "$CACHE/delics" --data.frame_folder "$CACHE/frames"
 
-.venv-mr2/bin/python -u $FANG/evaluate.py 0 results/fang checkpoints/Fang320-case000/last.ckpt \
+.venv/bin/python -u $FANG/evaluate.py 0 results/fang checkpoints/Fang320-case000/last.ckpt \
     --folder "$CACHE/delics"
 ```
 

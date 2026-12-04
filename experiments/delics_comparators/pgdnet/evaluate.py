@@ -16,7 +16,7 @@ import h5py
 import torch
 from pgdnet import PGDNetModule
 
-from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
 
 
 def evaluate(
@@ -57,6 +57,7 @@ def evaluate(
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
+    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     rows = []
     seconds = 0.0
     with h5py.File(output / 'maps.h5', 'w') as maps:

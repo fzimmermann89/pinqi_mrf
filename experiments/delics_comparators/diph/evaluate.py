@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from diph.model import DiphModule, temporal_basis
-from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 
 
@@ -82,6 +82,7 @@ def evaluate(
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
+    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     generator = torch.Generator(model.device)
     rows, maps, seconds = [], [], []
     for item in dataset:

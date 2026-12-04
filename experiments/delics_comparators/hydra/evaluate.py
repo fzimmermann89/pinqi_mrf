@@ -15,7 +15,7 @@ import torch
 import yaml
 from hydra_mrf import HydraMapper, low_rank_restoration
 
-from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
 from pinqi_mrf.pinqi import PINQI
 from pinqi_mrf.supervised import SupervisedModule
 from pinqi_mrf.train import T1_DISPLAY_RANGE, T2_DISPLAY_RANGE
@@ -60,7 +60,10 @@ def main() -> None:
         for _ in range(30):
             (vector,) = nufft.H(*nufft(vector / vector.norm()))
         lipschitz = float(vector.norm())
-    mapper = HydraMapper.load_from_checkpoint(args.mapper, map_location='cpu').cuda().eval()
+    mapper = HydraMapper.load_from_checkpoint(args.mapper, map_location='cpu', weights_only=False).cuda().eval()
+    mapper_dictionary = mapper.hparams.dictionary_sha256
+    if mapper_dictionary is not None and mapper_dictionary != module.reference_dictionary_sha256:
+        raise ValueError('The HYDRA mapper was trained on a different DELICS dictionary.')
 
     dataset = DelicsRadialDataset(
         Path(data['folder']),
@@ -69,6 +72,7 @@ def main() -> None:
         delics_noise_std=data['val_noise_std'],
         include_references=True,
     )
+    check_cache_dictionaries(dataset.files, module.reference_dictionary_sha256)
 
     def load(index: int) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         sample = cast(dict[str, torch.Tensor], dataset[index])

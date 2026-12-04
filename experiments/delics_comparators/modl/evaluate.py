@@ -11,7 +11,7 @@ import h5py
 import torch
 from subspace_modl import MoDLModule
 
-from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
 from pinqi_mrf.pinqi import PINQI
 from pinqi_mrf.supervised import SupervisedModule
 
@@ -72,6 +72,7 @@ def evaluate(
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
+    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     output.mkdir(parents=True, exist_ok=True)
     rows, seconds = [], []
     with h5py.File(output / 'maps.h5', 'w') as maps, torch.no_grad():

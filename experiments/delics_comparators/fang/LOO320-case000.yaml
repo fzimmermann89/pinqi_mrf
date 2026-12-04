@@ -1,5 +1,5 @@
 # Fang SCQ_S, fold with case000 held out. The other folds swap the case lists and the run directory.
-# The data section equals that of experiments/20261123-x3-loo-320/LOO320-case000.yaml.
+# The data section equals that of experiments/delics/folds/case000.yaml.
 data:
   brainweb_loss_weight: 0.0
   delics_batch_size: 8

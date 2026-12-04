@@ -342,9 +342,10 @@ class PGDNetModule(SupervisedModule):
         targets = {key: sample[key].clone() for key in ('m0', 't1', 't2', 'mask')}
         for index in range(len(frames)):
             transform = _draw_transform((frames.shape[-2], frames.shape[-1]), frames.device)
-            m0 = sample['m0'][index]
-            maps = _warp(torch.stack((m0.real, m0.imag, sample['t1'][index], sample['t2'][index]))[None], transform)[0]
-            mask = _warp(sample['mask'][index][None, None].float(), transform, nearest=True)[0, 0].bool()
+            m0 = _warp(sample['m0'][index][None, None], transform)[0, 0]
+            maps = torch.stack((sample['t1'][index], sample['t2'][index], sample['mask'][index]))
+            t1, t2, mask = _warp(maps[None], transform, nearest=True)[0].unbind()
+            mask = mask.bool()
             field = sample['bias_field'][index]
             if mask.any():
                 field = field - field[mask].mean()
@@ -352,8 +353,8 @@ class PGDNetModule(SupervisedModule):
             else:
                 field = torch.zeros_like(field)
             multiplier = 1 + sample['bias_strength'][index] * field
-            targets['m0'][index] = torch.complex(maps[0], maps[1]) * multiplier
-            targets['t1'][index], targets['t2'][index], targets['mask'][index] = maps[2], maps[3], mask
+            targets['m0'][index] = m0 * multiplier
+            targets['t1'][index], targets['t2'][index], targets['mask'][index] = t1, t2, mask
             for start in range(0, frames.shape[1], 32):
                 chunk = slice(start, start + 32)
                 frames[index, chunk] = _warp(frames[index, chunk], transform) * multiplier

@@ -132,7 +132,7 @@ no part in the MoDL reconstruction or its timing.
 
 - `metrics.csv`: per slice and parameter, unclipped masked MAE (ms), SSIM and HFEN for
   `modl` and `cg`, by `_evaluate_relaxation_time_validation` as in
-  `mrf-thesis-loo-320/uncapped/evaluate.py`.
+  `experiments/delics/evaluation/evaluate.py`.
 - `maps.h5`: per slice the metric mask and, per method, complex `m0`, and `t1`, `t2` in
   seconds.
 - `metadata.json`: checkpoint, epoch, noise, slices, MoDL seconds per slice.

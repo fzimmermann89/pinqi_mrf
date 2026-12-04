@@ -116,11 +116,11 @@ cd ~/code/pinqi_mrf
 export PYTHONPATH="$PWD/src"
 D=experiments/delics_comparators/supermrf
 
-.venv-mr2/bin/python $D/train.py fit -c $D/LOO320-case000.yaml \
+.venv/bin/python $D/train.py fit -c $D/LOO320-case000.yaml \
     --data.folder "$CACHE/delics" --data.frame_folder "$CACHE/frames" \
     --run_name SuperMRF-LOO320-case000
 
-.venv-mr2/bin/python $D/evaluate.py case000 "$CACHE/delics" \
+.venv/bin/python $D/evaluate.py case000 "$CACHE/delics" \
     checkpoints/SuperMRF-LOO320-case000/last.ckpt results/supermrf/case000
 ```
 

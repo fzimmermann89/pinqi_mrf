@@ -1,5 +1,5 @@
 # HYDRA comparator, fold case000. `data` and `model` repeat the acquisition and evaluation settings of
-# the canonical experiments/20261123-x3-loo-320/LOO320-case000.yaml. `model` is passed to
+# the canonical experiments/delics/folds/case000.yaml. `model` is passed to
 # pinqi_mrf.supervised.SupervisedModule, used for coil calibration, metrics and the CG control only.
 data:
   folder: data/delics/radial

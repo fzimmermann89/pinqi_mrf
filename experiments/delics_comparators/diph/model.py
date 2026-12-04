@@ -10,7 +10,7 @@ metrics; its Toeplitz operator and operator scaling are not used.
 """
 
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from guided_diffusion.nn import update_ema
 from guided_diffusion.respace import SpacedDiffusion, space_timesteps
 from guided_diffusion.unet import MRFModel
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.pinqi import ParameterTuple
@@ -217,6 +218,17 @@ class DiphModule(BaseModule):
             rescale_timesteps=False,
         )
 
+    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
+        """Keep the saved subject split when restoring a training run."""
+        super().on_load_checkpoint(checkpoint)
+        if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
+            data = self.trainer.datamodule  # type: ignore[attr-defined]
+            saved = checkpoint.get('datamodule_hyper_parameters')
+            if not isinstance(saved, Mapping) or any(
+                set(saved.get(key, ())) != set(data.hparams[key]) for key in ('train_case_ids', 'val_case_ids')
+            ):
+                raise ValueError('The checkpoint uses a different DiPh subject split.')
+
     def on_fit_start(self) -> None:
         """Verify the basis of the cached targets and take the normalization of the training subjects."""
         data = self.trainer.datamodule  # type: ignore[attr-defined]
@@ -225,7 +237,10 @@ class DiphModule(BaseModule):
             raise ValueError('The prepared targets use another temporal basis than this model.')
         if not np.isfinite(data.scale) or data.scale <= 0:
             raise ValueError(f'The training coefficient scale must be finite and positive, got {data.scale}.')
-        self.scale.fill_(data.scale)
+        if self.trainer.ckpt_path is None:
+            self.scale.fill_(data.scale)
+        elif not torch.isclose(self.scale, self.scale.new_tensor(data.scale)):
+            raise ValueError('The checkpoint uses a different DiPh coefficient scale.')
         self._training_diffusion = self.diffusion(self.hparams.diffusion_steps)
 
     def training_step(self, batch: torch.Tensor, _batch_idx: int) -> torch.Tensor:
