@@ -1,0 +1,65 @@
+# HYDRA comparator, fold case000. `data` and `model` repeat the acquisition and evaluation settings of
+# the canonical experiments/delics/folds/case000.yaml. `model` is passed to
+# pinqi_mrf.supervised.SupervisedModule, used for coil calibration, metrics and the CG control only.
+data:
+  folder: data/delics/radial
+  train_case_ids:
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case006
+  - case007
+  - case008
+  - case009
+  val_case_ids:
+  - case000
+  val_slice_trim:
+  - 7
+  - 3
+  val_noise_std: 0.008
+model:
+  reference_dictionary: data/delics/dictionary-two.mat
+  image_size: 256
+  n_readout_samples: 256
+  n_coils: 8
+  n_compressed_coils: 8
+  n_subspace_coefficients: 10
+  n_timepoints: 320
+  nonlinear_solver_batch_size: 2048
+  relaxation_bounds:
+  - - 0.02
+    - 5.0
+  - - 0.01
+    - 4.0
+  parameter_ranges:
+  - - -1.0
+    - 1.0
+    - 360
+  - - -1.0
+    - 1.0
+    - 220
+hydra:
+  # Stage 1, minNuc_NoDictProj.m: 100 accelerated proximal gradient steps from zero. lambda is relative
+  # to the largest singular value of A^H y of each slice and is selected by `evaluate.py --tune` on
+  # training subjects; the step is relative to the reciprocal squared operator norm.
+  restoration:
+    stepsize: 0.9
+    max_iterations: 100
+  tuning:
+    regularization: [1.0e-3, 3.0e-3, 1.0e-2, 3.0e-2, 1.0e-1, 3.0e-1]
+    slices_per_case: 1
+  # Stage 2, MRF_FullNL_ResCNN_T1T2_L1000_Train.py; trained once on simulations for all folds.
+  mapper:
+    grid_step_ms: 10
+    validation_fraction: 0.2
+    batch_size: 50
+    max_epochs: 50
+    lr: 1.0e-3
+    lr_decay_factor: 0.1
+    lr_decay_epochs: 10
+    kernel_weight_decay: 1.0e-4
+    head_max_norm: 3.0
+  voxel_chunk_size: 8192
+seed_everything: 42

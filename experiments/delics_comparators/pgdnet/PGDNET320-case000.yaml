@@ -1,0 +1,79 @@
+# PGD-Net, fold with case000 held out. Data and signal-model sections equal LOO320-case000.yaml
+# of the PINQI experiment, apart from the batch size of one used in the paper.
+data:
+  delics_batch_size: 1
+  folder: data/delics/radial
+  frame_coils: 8
+  frame_folder: data/delics/frames
+  frame_noise:
+  - 0.002
+  - 0.01
+  frame_timepoints: 320
+  n_coils: 8
+  num_workers: 2
+  size: 256
+  train_case_ids:
+  - case001
+  - case002
+  - case003
+  - case004
+  - case005
+  - case006
+  - case007
+  - case008
+  - case009
+  val_batch_size: 1
+  val_case_ids:
+  - case000
+  val_slice_trim:
+  - 7
+  - 3
+  val_noise_std: 0.008
+model:
+  reference_dictionary: data/delics/dictionary-two.mat
+  decoder_checkpoint: checkpoints/pgdnet-decoder-320.pt
+  encoder_checkpoint: null
+  n_stages: 5
+  n_features_encoder:
+  - 64
+  - 128
+  - 256
+  - 512
+  n_hidden_decoder:
+  - 300
+  map_scales:
+  - 1.0
+  - 0.1
+  map_loss_weights:
+  - 1.0
+  - 0.3
+  - 0.6
+  data_consistency_weight: 0.001
+  lr: 0.001
+  image_size: 256
+  n_coils: 8
+  n_compressed_coils: 8
+  n_readout_samples: 256
+  n_subspace_coefficients: 10
+  n_timepoints: 320
+  nonlinear_solver_batch_size: 2048
+  relaxation_bounds:
+  - - 0.02
+    - 5.0
+  - - 0.01
+    - 4.0
+  parameter_ranges:
+  - - -1.0
+    - 1.0
+    - 360
+  - - -1.0
+    - 1.0
+    - 220
+seed_everything: 42
+trainer:
+  accelerator: gpu
+  devices: 1
+  log_every_n_steps: 10
+  max_epochs: 500
+  num_sanity_val_steps: 1
+  precision: 32-true

@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import wandb
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.rank_zero import rank_zero_warn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
@@ -63,6 +64,20 @@ class RelaxationTimeValidationResult:
     baseline_ssim: torch.Tensor
     ssim_plotrange: torch.Tensor
     baseline_ssim_plotrange: torch.Tensor
+
+    def export_scores(self, *, baseline: bool = False) -> dict[str, float]:
+        """Return slice scores, using NaN for metrics with no scored voxels or windows."""
+        mae = float(self.baseline_mae if baseline else self.mae) if self.scored_count else math.nan
+        ssim = float(self.baseline_ssim if baseline else self.ssim) if self.ssim_count else math.nan
+        hfen_count = self.baseline_hfen_count if baseline else self.hfen_count
+        hfen = float(self.baseline_hfen if baseline else self.hfen) if hfen_count else math.nan
+        if (
+            (self.scored_count and not math.isfinite(mae))
+            or (self.ssim_count and not math.isfinite(ssim))
+            or (hfen_count and not math.isfinite(hfen))
+        ):
+            raise ValueError(f'Nonfinite scored metric: MAE={mae}, SSIM={ssim}, HFEN={hfen}.')
+        return {'ssim': ssim, 'hfen': hfen, 'mae_ms': 1000 * mae}
 
 
 @dataclass
@@ -723,7 +738,10 @@ class BaseModule(pl.LightningModule):
                 )
         self.validation_metric_totals.clear()
 
-        if not self.trainer.is_global_zero or not self.validation_step_outputs:
+        if not self.trainer.is_global_zero or not isinstance(self.logger, WandbLogger):
+            self.validation_step_outputs.clear()
+            return
+        if not self.validation_step_outputs:
             return
         for loader_id, batches in self.validation_step_outputs.items():
             outputs = ValidationFigureData(
@@ -922,7 +940,9 @@ class BaseModule(pl.LightningModule):
             f'{prefix}/ssim_t2_baseline_plotrange': result.t2.baseline_ssim_plotrange,
         }
 
-    def log_scored_slice_metrics(self, prefix: str, result: ParameterValidationResult) -> None:
+    def log_scored_slice_metrics(
+        self, prefix: str, result: ParameterValidationResult, *, include_baseline: bool = True
+    ) -> None:
         """Aggregate errors using only the voxels or slices scored by each metric."""
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
             for metric, suffix, score, count in (
@@ -931,6 +951,8 @@ class BaseModule(pl.LightningModule):
                 ('nrmse', '', scores.nrmse, scores.scored_count),
                 ('nrmse', '_baseline', scores.baseline_nrmse, scores.scored_count),
             ):
+                if suffix.startswith('_baseline') and not include_baseline:
+                    continue
                 # Lightning reduces the weighted sum and count across ranks.
                 self.log(
                     f'{prefix}/{metric}_{name}{suffix}',
@@ -950,6 +972,8 @@ class BaseModule(pl.LightningModule):
                 ('ssim', '_plotrange', scores.ssim_plotrange, scores.ssim_count),
                 ('ssim', '_baseline_plotrange', scores.baseline_ssim_plotrange, scores.ssim_count),
             ):
+                if suffix.startswith('_baseline') and not include_baseline:
+                    continue
                 count = torch.as_tensor(count, device=score.device)
                 key = f'{prefix}/{metric}_{name}{suffix}'
                 totals = torch.stack((torch.where(count > 0, score, 0) * count, count)).detach()

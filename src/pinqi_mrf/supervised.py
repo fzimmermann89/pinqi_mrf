@@ -18,6 +18,7 @@ from pinqi_mrf.data import (
     DelicsRadialDataset,
     DelicsRadialReferenceBatch,
     ValidationLoaderType,
+    check_cache_dictionaries,
 )
 from pinqi_mrf.delics_frames import (
     DelicsFrameBatch,
@@ -96,11 +97,7 @@ class SupervisedModule(BaseModule):
 
     def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
         """Require tagged caches to match the dictionary used to build the model."""
-        for path, case in files:
-            with h5py.File(path) as cached:
-                expected = cached.attrs.get('dictionary_sha256')
-            if expected is not None and self.reference_dictionary_sha256 != expected:
-                raise ValueError(f'The model dictionary does not match the prepared cache for {case}.')
+        check_cache_dictionaries(files, self.reference_dictionary_sha256)
 
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""

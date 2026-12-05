@@ -81,6 +81,15 @@ class ValidationLoaderType(StrEnum):
 IncludeReferences = TypeVar('IncludeReferences', Literal[False], Literal[True])
 
 
+def check_cache_dictionaries(files: Sequence[tuple[Path, str]], dictionary_sha256: str | None) -> None:
+    """Require tagged radial caches to match the dictionary used by the model."""
+    for path, case in files:
+        with h5py.File(path, 'r') as cached:
+            expected = cached.attrs.get('dictionary_sha256')
+        if expected is not None and dictionary_sha256 != expected:
+            raise ValueError(f'The model dictionary does not match the prepared cache for {case}.')
+
+
 class DelicsRadialDataset(
     torch.utils.data.Dataset[DelicsRadialBatch | DelicsRadialReferenceBatch],
     Generic[IncludeReferences],
