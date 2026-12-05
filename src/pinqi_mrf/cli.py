@@ -229,9 +229,9 @@ class PinqiTrainer(pl.Trainer):
         )
 
 
-def main() -> None:
+def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:
     """Run the CLI."""
-    PinqiLightningCLI(
+    cli_type(
         PretrainModule,
         PretrainDataModule,
         trainer_class=PinqiTrainer,
