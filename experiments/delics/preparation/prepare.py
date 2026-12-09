@@ -24,6 +24,7 @@ from pinqi_mrf.acquisition import create_radial_trajectory
 N_COILS = 8
 N_FRAMES = 352
 SIZE = 256
+SUBSTEPS = 8  # refinement positions per dictionary step along T1 and T2
 COMPLEX32 = np.dtype([('r', '<f2'), ('i', '<f2')])
 
 
@@ -55,28 +56,45 @@ def coil_maps(frames: torch.Tensor) -> torch.Tensor:
 
 
 class Dictionary:
-    """Dictionary matching with a complex M0 per voxel."""
+    """Dictionary matching with a complex M0 per voxel, refined between the grid points."""
 
     def __init__(self, path: Path, device: torch.device) -> None:
         """Load the 500-frame dictionary of make_dictionary.py."""
         data = loadmat(path, variable_names=['I_two', 'T1', 'T2'])
-        t1, t2 = np.meshgrid(data['T1'].ravel() / 1000, data['T2'].ravel() / 1000, indexing='ij')
-        self.t1 = torch.as_tensor(t1.ravel(), device=device, dtype=torch.float32)
-        self.t2 = torch.as_tensor(t2.ravel(), device=device, dtype=torch.float32)
-        self.fingerprints = torch.as_tensor(data['I_two'].reshape(-1, 500), device=device, dtype=torch.complex64)
-        self.norms = torch.linalg.vector_norm(self.fingerprints, dim=1)
-        self.matched_filter = (self.fingerprints / self.norms[:, None]).conj().contiguous()
+        self.t1 = torch.as_tensor(data['T1'].ravel() / 1000, device=device, dtype=torch.float32)
+        self.t2 = torch.as_tensor(data['T2'].ravel() / 1000, device=device, dtype=torch.float32)
+        self.fingerprints = torch.as_tensor(data['I_two'], device=device, dtype=torch.complex64)[:, :, 0]
+        fingerprints = self.fingerprints.flatten(0, 1)
+        self.matched_filter = (fingerprints / torch.linalg.vector_norm(fingerprints, dim=1)[:, None]).conj()
+        offsets = torch.linspace(-1, 1, 2 * SUBSTEPS + 1, device=device)
+        self.offsets = torch.stack(torch.meshgrid(offsets, offsets, indexing='ij'), dim=-1).flatten(0, 1)
 
     def match(self, signal: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return M0, T1 and T2 [s] for signals (frame, voxel)."""
-        m0, index = [], []
+        """Return M0, T1 and T2 [s] for signals (frame, voxel).
+
+        After the grid match, bilinearly interpolated fingerprints within one grid step
+        of the best entry are matched, with SUBSTEPS positions per step along T1 and T2.
+        """
+        m0, t1, t2 = [], [], []
         for chunk in signal.split(256, dim=1):
-            correlation = self.matched_filter @ chunk
-            best = correlation.abs().argmax(dim=0)
-            m0.append(correlation.gather(0, best[None])[0] / self.norms[best])
-            index.append(best)
-        best = torch.cat(index)
-        return torch.cat(m0), self.t1[best], self.t2[best]
+            best = (self.matched_filter @ chunk).abs().argmax(dim=0)
+            grid = torch.stack((best // len(self.t2), best % len(self.t2)), dim=-1)
+            position = (grid[:, None] + self.offsets).clamp_min(0)
+            position = torch.minimum(position, position.new_tensor([len(self.t1) - 1, len(self.t2) - 1]))
+            lower = position.floor().long().clamp_max(position.new_tensor([len(self.t1) - 2, len(self.t2) - 2]).long())
+            weight = position - lower
+            i, j, wi, wj = lower[..., 0], lower[..., 1], weight[..., 0, None], weight[..., 1, None]
+            candidates = (1 - wi) * ((1 - wj) * self.fingerprints[i, j] + wj * self.fingerprints[i, j + 1]) + wi * (
+                (1 - wj) * self.fingerprints[i + 1, j] + wj * self.fingerprints[i + 1, j + 1]
+            )
+            correlation = torch.einsum('vcf,fv->vc', candidates.conj(), chunk)
+            energy = candidates.abs().square().sum(dim=-1)
+            pick = (correlation.abs().square() / energy).argmax(dim=1, keepdim=True)
+            m0.append((correlation.gather(1, pick) / energy.gather(1, pick))[:, 0])
+            i, j, wi, wj = (x.gather(1, pick)[:, 0] for x in (i, j, wi[..., 0], wj[..., 0]))
+            t1.append(self.t1[i] + wi * (self.t1[i + 1] - self.t1[i]))
+            t2.append(self.t2[j] + wj * (self.t2[j + 1] - self.t2[j]))
+        return torch.cat(m0), torch.cat(t1), torch.cat(t2)
 
 
 def write_frames(group: h5py.Group, frames: torch.Tensor) -> None:

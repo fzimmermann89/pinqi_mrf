@@ -3,7 +3,9 @@
 The released dictionary starts each fingerprint from equilibrium. The scanner
 repeats the inversion-prepared FISP train, so the stored train starts from the
 magnetization left by the trains before it. Between trains only the longitudinal
-Z0 state is kept. The output contains T1 and T2 in ms and I_two (T1, T2, 1, 500).
+Z0 state is kept. The T1 and T2 grids of the released dictionary are refined by
+inserting the midpoint of every step, which halves all step sizes. The output
+contains T1 and T2 in ms and I_two (T1, T2, 1, 500).
 """
 
 import argparse
@@ -18,6 +20,12 @@ N_PRECEDING_TRAINS = 2
 INVERSION_TIME = 0.015  # s
 
 
+def halve_steps(grid: np.ndarray) -> np.ndarray:
+    """Insert the midpoint between every pair of neighbouring grid values."""
+    grid = grid.ravel().astype(np.float64)
+    return np.insert(grid, np.arange(1, len(grid)), (grid[1:] + grid[:-1]) / 2)
+
+
 @torch.inference_mode()
 def main() -> None:
     """Simulate the acquired train for every dictionary entry."""
@@ -30,7 +38,9 @@ def main() -> None:
     device = torch.device('cuda')
     flip_angle = torch.as_tensor(np.deg2rad(released['FA'].ravel()), device=device)
     phase = torch.as_tensor(np.deg2rad(released['FA_i'].ravel().astype(np.float64)), device=device)
-    tr, te, t1, t2 = (torch.as_tensor(released[key].ravel() / 1000, device=device) for key in ('TR', 'TE', 'T1', 'T2'))
+    tr, te = (torch.as_tensor(released[key].ravel() / 1000, device=device) for key in ('TR', 'TE'))
+    t1_ms, t2_ms = halve_steps(released['T1']), halve_steps(released['T2'])
+    t1, t2 = (torch.as_tensor(grid / 1000, device=device) for grid in (t1_ms, t2_ms))
     inversion = InversionBlock(torch.tensor(INVERSION_TIME, dtype=tr.dtype, device=device))
     fisp = FispBlock(flip_angle, phase, te, tr)
 
@@ -47,7 +57,7 @@ def main() -> None:
             state, echoes = fisp(parameters, state)
         fingerprints[begin : begin + 40, :, 0] = torch.stack(echoes, dim=-1).cpu().numpy()
 
-    savemat(args.output, {'T1': released['T1'], 'T2': released['T2'], 'I_two': fingerprints})
+    savemat(args.output, {'T1': t1_ms[None], 'T2': t2_ms[None], 'I_two': fingerprints})
 
 
 if __name__ == '__main__':
