@@ -91,7 +91,7 @@ learning-rate schedule, weight average. Data keep the global scale of the caches
   frames, masks, matched reference maps). Evaluation input; in training only the list
   of valid slices is read.
 - `data.frame_folder`: frame cache `caseNNN-t352-c8.h5` from
-  `pinqi_mrf.prepare_delics_frames`. Training uses its frames only.
+  `experiments/delics/preparation/prepare.py`. Training uses its frames only.
 - `model.reference_dictionary`: `dictionary-two.mat`, defining basis and dictionary.
 
 ## Execution

@@ -113,7 +113,7 @@ component or frame augmentation. The inherited `SupervisedModule`/`DelicsFramePr
 
 - Canonical snapshot source on `PYTHONPATH` (`pinqi_mrf` with `BaseModule`, `DelicsRadialDataset`), the author
   checkout, and this folder's parent.
-- Frame cache `<frames>/<case>-t352-c8.h5` from `pinqi_mrf.prepare_delics_frames` for all ten subjects; its
+- Frame cache `<frames>/<case>-t352-c8.h5` from `experiments/delics/preparation/prepare.py` for all ten subjects; its
   `frames`, `t1` and `t2` are read.
 - Radial cache `<radial>/delics_radial_<case>.h5` (k-space, masks, reference maps) for evaluation.
 - `dictionary-two.mat` as in the PINQI fold configurations.

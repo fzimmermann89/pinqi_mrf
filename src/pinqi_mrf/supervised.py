@@ -467,7 +467,6 @@ class SupervisedDataModule(DataModule):
             prepared_train = DelicsFrameDataset(
                 delics_train,
                 self.frame_folder,
-                image_size=self.size,
                 n_timepoints=self.frame_timepoints,
                 n_coils=self.frame_coils,
                 noise=self.frame_noise,
