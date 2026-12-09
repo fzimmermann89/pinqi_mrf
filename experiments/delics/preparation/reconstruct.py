@@ -158,16 +158,18 @@ def coil_maps(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> mr2.ope
 
 
 class Problem:
-    """Frame batches distributed over all GPUs, with the operators of the regularized normal equation.
+    """Frame batches distributed over the GPUs, with the operators of the regularized normal equation.
 
     Each GPU owns a contiguous block of frame batches with its own Fourier and DCF operators.
     The temporal penalty lam (x - B^H B x) uses the subspace coefficients c = B x, which CG
     carries along, so one pass over the frame batches applies the whole normal operator.
     """
 
-    def __init__(self, kdata: mr2.data.KData, dcf: mr2.data.DcfData, shifts: torch.Tensor, basis: torch.Tensor) -> None:
-        """Distribute the operators over the GPUs."""
-        self.devices = [torch.device(f'cuda:{i}') for i in range(torch.cuda.device_count())]
+    def __init__(
+        self, kdata: mr2.data.KData, dcf: mr2.data.DcfData, shifts: torch.Tensor, basis: torch.Tensor, n_gpus: int
+    ) -> None:
+        """Distribute the operators over the first n_gpus GPUs."""
+        self.devices = [torch.device(f'cuda:{i}') for i in range(n_gpus)]
         kdata = kdata.rearrange('(n batch) ... -> n batch ...', batch=BATCH_SIZE)
         self.kdata = kdata.data
         self.n_batches = len(kdata.data)
@@ -285,7 +287,10 @@ def main() -> None:
     parser.add_argument('--input', type=Path, required=True, help='Deli-CS release with training/ and shared/.')
     parser.add_argument('--dictionary', type=Path, required=True, help='Output of make_dictionary.py.')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--gpus', type=int, default=torch.cuda.device_count(), help='Number of GPUs (default: all).')
     args = parser.parse_args()
+    if not 1 <= args.gpus <= torch.cuda.device_count():
+        parser.error(f'--gpus must be between 1 and {torch.cuda.device_count()}')
 
     kdata, dcf = load(args.input, args.case)
     gre = load_gre(args.input, args.case)
@@ -305,7 +310,7 @@ def main() -> None:
     print(f'{len(shifts)} slabs; saving {saved.start}-{first}, {depth[first]:.1f} to {depth[saved.start]:.1f} mm')
 
     pca = temporal_basis(args.dictionary)
-    problem = Problem(kdata, dcf, shifts, pca._compression_matrix[0])
+    problem = Problem(kdata, dcf, shifts, pca._compression_matrix[0], args.gpus)
     del kdata, dcf
     rhs, rhs_coefficients = problem.adjoint()
     csm = coil_maps(rhs, pca)

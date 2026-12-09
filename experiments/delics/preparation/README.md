@@ -25,8 +25,9 @@ frame caches and radial validation files used for DELICS training.
 All steps run in this package's environment; install the `delics` extra for
 cuFINUFFT. The reconstruction of one subject took 20 minutes of CG
 and about an hour in total on eight 80 GB A100 GPUs, with a peak of 1.35 TB CPU
-memory. The input folder must contain the release's `training/` and `shared/`
-directories.
+memory. `reconstruct.py` uses all visible GPUs; `--gpus N` limits it to the
+first N (or select them with `CUDA_VISIBLE_DEVICES`). The input folder must
+contain the release's `training/` and `shared/` directories.
 
 ```sh
 prep=experiments/delics/preparation
