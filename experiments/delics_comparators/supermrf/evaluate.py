@@ -92,9 +92,9 @@ def evaluate(
         'checkpoint': str(checkpoint),
         'epoch': state['epoch'],
         'global_step': state['global_step'],
-        'spokes': model.hparams.n_timepoints,
+        'spokes': model.acquisition_config.n_timepoints,
         'noise': noise_std,
-        'inference_relaxation_bounds_seconds': model.hparams.relaxation_bounds,
+        'inference_relaxation_bounds_seconds': model.acquisition_config.relaxation_bounds,
         'clip_metrics_to_target_range': False,
         # The first slice includes NUFFT plan creation and is excluded.
         'seconds_per_slice': sum(seconds[1:]) / (len(seconds) - 1) if len(seconds) > 1 else None,

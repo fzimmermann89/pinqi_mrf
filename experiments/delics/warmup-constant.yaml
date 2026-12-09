@@ -1,5 +1,7 @@
 model:
-  lr_schedule: warmup_constant
-  lr: 0.0009
-  adam_beta1: 0.9
-  ema_decay: 0.99
+  optimizer:
+    lr_schedule: warmup_constant
+    lr: 0.0009
+    adam_beta1: 0.9
+  ema:
+    decay: 0.99

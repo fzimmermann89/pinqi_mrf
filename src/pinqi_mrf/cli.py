@@ -71,8 +71,8 @@ class PinqiLightningCLI(LightningCLI):
         if subcommand == 'supervised':
             parser.link_arguments('data.brainweb_loss_weight', 'model.brainweb_loss_weight', apply_on='instantiate')
         if subcommand == 'pretrain':
-            parser.link_arguments('data.n_coils', 'model.n_coils', apply_on='instantiate')
-            parser.link_arguments('data.size', 'model.image_size', apply_on='instantiate')
+            parser.link_arguments('data.n_coils', 'model.acquisition.n_coils', apply_on='instantiate')
+            parser.link_arguments('data.size', 'model.acquisition.image_size', apply_on='instantiate')
         return parser
 
     def add_arguments_to_parser(self, parser: LightningArgumentParser) -> None:

@@ -16,50 +16,55 @@ data:
   val_noise_std: 0.008
 model:
   brainweb_delics_csms: false
-  ema_decay: 0.97
-  ema_eval: true
-  ema_update_interval: 4
-  image_size: 256
-  loss_l1: 0.0
-  loss_ssim: 0.0
-  loss_weights:
-  - 0.2
-  - 0.1
-  - 0.1
-  - 0.8
-  lr: 0.0006
-  n_coils: 8
-  n_compressed_coils: 8
-  n_features_image_net:
-  - 48
-  - 64
-  - 96
-  - 128
-  n_features_parameter_net:
-  - 64
-  - 128
-  - 192
-  - 256
-  n_iterations: 4
-  n_readout_samples: 256
-  n_subspace_coefficients: 10
-  n_timepoints: 320
-  nonlinear_solver_batch_size: 2048
-  relaxation_loss: log_l1
-  scalar_lr_multiplier: 2.0
-  weight_decay: 0.001
-  relaxation_bounds:
-  - - 0.02
-    - 5.0
-  - - 0.01
-    - 4.0
-  parameter_ranges:
-  - - -1.0
-    - 1.0
-    - 360
-  - - -1.0
-    - 1.0
-    - 220
+  acquisition:
+    image_size: 256
+    n_coils: 8
+    n_compressed_coils: 8
+    n_readout_samples: 256
+    n_subspace_coefficients: 10
+    n_timepoints: 320
+    relaxation_bounds:
+    - - 0.02
+      - 5.0
+    - - 0.01
+      - 4.0
+    parameter_ranges:
+    - - -1.0
+      - 1.0
+      - 360
+    - - -1.0
+      - 1.0
+      - 220
+  pinqi:
+    n_features_image_net:
+    - 48
+    - 64
+    - 96
+    - 128
+    n_features_parameter_net:
+    - 64
+    - 128
+    - 192
+    - 256
+    n_iterations: 4
+    nonlinear_solver_batch_size: 2048
+  ema:
+    decay: 0.97
+    eval: true
+    update_interval: 4
+  loss:
+    l1_weight: 0.0
+    ssim_weight: 0.0
+    weights:
+    - 0.2
+    - 0.1
+    - 0.1
+    - 0.8
+    relaxation_loss: log_l1
+  optimizer:
+    lr: 0.0006
+    scalar_lr_multiplier: 2.0
+    weight_decay: 0.001
 seed_everything: 42
 trainer:
   accelerator: gpu

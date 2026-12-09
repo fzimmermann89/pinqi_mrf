@@ -27,6 +27,7 @@ def evaluate(
     case = f'case{index:03d}'
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
     epoch, global_step = state['epoch'], state['global_step']
+    acquisition = dict(state['hyper_parameters']['acquisition'], reference_dictionary=dictionary)
     del state
     output = root / case
     output.mkdir(parents=True, exist_ok=True)
@@ -38,7 +39,7 @@ def evaluate(
             map_location='cpu',
             weights_only=False,
             strict=True,
-            reference_dictionary=dictionary,
+            acquisition=acquisition,
         )
         .cuda()
         .eval()
@@ -50,8 +51,8 @@ def evaluate(
         'checkpoint': str(checkpoint),
         'epoch': epoch,
         'global_step': global_step,
-        'ema': model.hparams.ema_eval,
-        'spokes': model.hparams.n_timepoints,
+        'ema': model.ema_config.eval,
+        'spokes': model.acquisition_config.n_timepoints,
         'noise': 0.008,
         't2_cap_seconds': None,
     }
@@ -74,20 +75,18 @@ def evaluate(
             ref_m0 = batch['reference_m0'][:, None, None]
             result = model.evaluate_parameter_validation(pinqi, cg, batch['mask'].bool(), ref_t1, ref_t2, ref_m0)
             for name, scores in (('t1', result.t1), ('t2', result.t2)):
-                for method, prefix in (('cg', 'baseline_'), ('pinqi', '')):
+                for method, m in (('cg', scores.baseline_metrics), ('pinqi', scores.metrics)):
                     row = {
                         'case': case,
                         'slice': z,
                         'parameter': name,
                         'method': method,
-                        'ssim': float(getattr(scores, prefix + 'ssim')),
-                        'hfen': float(getattr(scores, prefix + 'hfen')),
-                        'mae_ms': 1000 * float(getattr(scores, prefix + 'mae')),
+                        **m.export_scores(),
                     }
                     rows.append(row)
                     if is_example:
                         example_scores[f'{name}_{method}'] = {
-                            'mae': float(getattr(scores, prefix + 'mae')),
+                            'mae': float(m.mae),
                             'ssim': row['ssim'],
                             'hfen': row['hfen'],
                         }

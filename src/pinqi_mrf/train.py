@@ -2,11 +2,9 @@
 
 import copy
 import gc
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from pathlib import Path
-from typing import Any, ClassVar, Literal, cast
+from typing import Any, ClassVar, TypeVar, cast
 
 import cmap
 import einops
@@ -22,9 +20,18 @@ from mr2.operators.NonUniformFastFourierOp import SubspaceNonUniformFastFourierO
 
 from pinqi_mrf.acquisition import AcquisitionData, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
+from pinqi_mrf.config import (
+    AcquisitionConfig,
+    ConfigModel,
+    CSMConfig,
+    EMAConfig,
+    LossConfig,
+    OptimizerConfig,
+    PINQIModelConfig,
+)
 from pinqi_mrf.data import BatchType, DelicsRadialReferenceBatch, ValidationLoaderType
-from pinqi_mrf.losses import has_ssim_window, ssim_loss
-from pinqi_mrf.metrics import hfen
+from pinqi_mrf.losses import ssim_loss
+from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 from pinqi_mrf.plotting import (
@@ -47,31 +54,12 @@ class RelaxationTimeValidationResult:
     target: torch.Tensor
     baseline: torch.Tensor
     prediction: torch.Tensor
-    mae: torch.Tensor
-    baseline_mae: torch.Tensor
-    nrmse: torch.Tensor
-    baseline_nrmse: torch.Tensor
-    scored_count: int
-    voxel_count: torch.Tensor
-    hfen: torch.Tensor
-    baseline_hfen: torch.Tensor
-    hfen_count: int
-    baseline_hfen_count: int
-    rmse: torch.Tensor
-    baseline_rmse: torch.Tensor
-    ssim_count: int
-    ssim: torch.Tensor
-    baseline_ssim: torch.Tensor
-    ssim_plotrange: torch.Tensor
-    baseline_ssim_plotrange: torch.Tensor
+    metrics: MapMetrics
+    baseline_metrics: MapMetrics
 
     def export_scores(self, *, baseline: bool = False) -> dict[str, float]:
-        """Return slice scores, using NaN for metrics with no scored voxels or windows."""
-        mae = float(self.baseline_mae if baseline else self.mae) if self.scored_count else math.nan
-        ssim = float(self.baseline_ssim if baseline else self.ssim) if self.ssim_count else math.nan
-        hfen_count = self.baseline_hfen_count if baseline else self.hfen_count
-        hfen_value = float(self.baseline_hfen if baseline else self.hfen) if hfen_count else math.nan
-        return {'ssim': ssim, 'hfen': hfen_value, 'mae_ms': 1000 * mae}
+        """Return per-slice summary scores for PINQI or the CG baseline."""
+        return (self.baseline_metrics if baseline else self.metrics).export_scores()
 
 
 @dataclass
@@ -99,126 +87,114 @@ class ValidationFigureData:
     mask: torch.Tensor
 
 
+ConfigT = TypeVar('ConfigT', bound=ConfigModel)
+
+
+def _resolve_config(config_type: type[ConfigT], value: ConfigT | Mapping[str, Any] | None) -> ConfigT:
+    if value is None:
+        return config_type()
+    if isinstance(value, config_type):
+        return value
+    return config_type.model_validate(value)
+
+
+DEFAULT_ACQUISITION = AcquisitionConfig()
+DEFAULT_PINQI = PINQIModelConfig()
+DEFAULT_CSM = CSMConfig()
+DEFAULT_EMA = EMAConfig()
+DEFAULT_OPTIMIZER = OptimizerConfig()
+DEFAULT_LOSS = LossConfig()
+
+
 class BaseModule(pl.LightningModule):
     """Shared reconstruction plumbing for PINQI-MRF training regimes."""
 
     hparams: Any
     reconstruction_type: ClassVar[type[PINQI]] = PINQI
+    _parameter_mask = staticmethod(parameter_mask)
 
     def __init__(
         self,
         *,
+        acquisition: AcquisitionConfig = DEFAULT_ACQUISITION,
+        pinqi: PINQIModelConfig = DEFAULT_PINQI,
+        csm: CSMConfig = DEFAULT_CSM,
+        ema: EMAConfig = DEFAULT_EMA,
+        optimizer: OptimizerConfig = DEFAULT_OPTIMIZER,
+        loss: LossConfig = DEFAULT_LOSS,
         signalmodel: mr2.operators.SignalModel | None = None,
-        reference_dictionary: Path | None = None,
-        n_subspace_coefficients: int = 10,
-        image_size: int = 256,
-        n_readout_samples: int = 256,
-        n_coils: int = 12,  # noqa: ARG002
-        n_compressed_coils: int | None = 8,  # noqa: ARG002
-        n_timepoints: int | None = None,
-        relaxation_bounds: tuple[tuple[float, float], ...] = ((0.1, 4.0), (0.01, 2.5)),
-        parameter_ranges: tuple[tuple[float, float, int], ...] = ((-0.995, 0.995, 240), (-0.995, 0.995, 200)),
-        trajectory: str = 'radial',
-        use_density_compensation: bool = False,  # noqa: ARG002
-        weight_scaling: bool = True,
-        ema_eval: bool = True,  # noqa: ARG002
-        ema_decay: float = 0.97,  # noqa: ARG002
-        ema_update_interval: int = 4,  # noqa: ARG002
-        normalize_inputs: bool = True,
-        use_image_net: bool = True,
-        use_parameter_net: bool = True,
-        use_dictionary_match: bool = True,
-        use_signal_feedback: bool = True,
-        share_parameter_net: bool = True,
-        n_iterations: int = 4,
-        use_ground_truth_csm: bool = False,  # noqa: ARG002
-        csm_estimation_iterations: int = 10,  # noqa: ARG002
-        csm_estimation_smoothing_width: int = 11,  # noqa: ARG002
-        csm_extrapolate: bool = True,  # noqa: ARG002
-        csm_refinement_iterations: tuple[int, ...] = (),
-        csm_refinement_shape: tuple[int, int] = (64, 64),
-        csm_refinement_weight: float = 1e-2,
-        csm_refinement_cg_iterations: int = 10,
-        phase_normalize_inputs: bool = True,
-        phase_normalization_shape: tuple[int, int] = (32, 32),
-        initial_cg_iterations: int = 5,
-        initial_cg_regularization: float = 1e-2,
-        image_cg_iterations: int = 20,
-        image_cg_tolerance: float = 1e-5,
-        n_features_parameter_net: Sequence[int] = (64, 128, 192, 256),
-        n_features_image_net: Sequence[int] = (48, 64, 96, 128),
-        nonlinear_solver_batch_size: int = 8192,
-        lr: float = 3.0e-4,  # noqa: ARG002
-        scalar_lr_multiplier: float = 5.0,  # noqa: ARG002
-        lr_schedule: Literal['onecycle', 'warmup_constant'] = 'onecycle',  # noqa: ARG002
-        adam_beta1: float | None = None,  # noqa: ARG002
-        weight_decay: float = 1e-3,  # noqa: ARG002
-        loss_weights: Sequence[float] = (0.2, 0.1, 0.1, 0.8),  # noqa: ARG002
-        relaxation_loss: Literal['log_l2', 'log_l1', 'physical_l1', 'hybrid'] = 'log_l2',  # noqa: ARG002
-        t2_loss_weight: float = 1.0,  # noqa: ARG002
-        loss_l1: float = 0.1,  # noqa: ARG002
-        loss_ssim: float = 0.0,  # noqa: ARG002
     ) -> None:
         """Initialize the shared reconstruction state."""
         super().__init__()
-        self.save_hyperparameters(ignore=['signalmodel'])
-        if reference_dictionary is not None:
-            self.hparams['reference_dictionary'] = str(reference_dictionary)
-            signalmodel = ReleasedDelics(reference_dictionary)
-        self.parameter_transform = LogRelaxationTransform(bounds=relaxation_bounds)
+        self.acquisition_config = _resolve_config(AcquisitionConfig, acquisition)
+        self.pinqi_config = _resolve_config(PINQIModelConfig, pinqi)
+        self.csm_config = _resolve_config(CSMConfig, csm)
+        self.ema_config = _resolve_config(EMAConfig, ema)
+        self.optimizer_config = _resolve_config(OptimizerConfig, optimizer)
+        self.loss_config = _resolve_config(LossConfig, loss)
+        self.save_hyperparameters(
+            {
+                'acquisition': self.acquisition_config.model_dump(mode='json'),
+                'pinqi': self.pinqi_config.model_dump(mode='json'),
+                'csm': self.csm_config.model_dump(mode='json'),
+                'ema': self.ema_config.model_dump(mode='json'),
+                'optimizer': self.optimizer_config.model_dump(mode='json'),
+                'loss': self.loss_config.model_dump(mode='json'),
+            }
+        )
+        if self.acquisition_config.reference_dictionary is not None:
+            signalmodel = ReleasedDelics(self.acquisition_config.reference_dictionary)
+        self.parameter_transform = LogRelaxationTransform(bounds=self.acquisition_config.relaxation_bounds)
         self.signalmodel = SubspaceLookup(
             signalmodel=signalmodel or mr2.operators.models.NeuroMRF(),
-            n_subspace_coefficients=n_subspace_coefficients,
+            n_subspace_coefficients=self.acquisition_config.n_subspace_coefficients,
             parameter_transform=self.parameter_transform,
-            parameter_ranges=parameter_ranges,
-            n_timepoints=n_timepoints,
+            parameter_ranges=self.acquisition_config.parameter_ranges,
+            n_timepoints=self.acquisition_config.n_timepoints,
         )
-        if self.n_compressed_coils > self.hparams.n_coils:
+        if self.n_compressed_coils > self.acquisition_config.n_coils:
             raise ValueError('n_compressed_coils must not exceed n_coils.')
-        self.matrix_size = mr2.data.SpatialDimension(1, image_size, image_size)
-        match trajectory:
-            case 'radial':
-                self.acquisition = create_radial_trajectory(
-                    n_spokes=self.signalmodel.n_timepoints,
-                    n_readout_samples=n_readout_samples,
-                )
-            case _:
-                raise ValueError(f'Unknown trajectory: {trajectory}')
+        self.matrix_size = mr2.data.SpatialDimension(
+            1, self.acquisition_config.image_size, self.acquisition_config.image_size
+        )
+        self.acquisition = create_radial_trajectory(
+            n_spokes=self.signalmodel.n_timepoints,
+            n_readout_samples=self.acquisition_config.n_readout_samples,
+        )
         self.pinqi = self.reconstruction_type(
             signalmodel=self.signalmodel,
-            n_subspace_coefficients=n_subspace_coefficients,
-            n_iterations=n_iterations,
-            n_features_parameter_net=n_features_parameter_net,
-            n_features_image_net=n_features_image_net,
-            csm_refinement_iterations=csm_refinement_iterations,
-            csm_refinement_shape=csm_refinement_shape,
-            csm_refinement_weight=csm_refinement_weight,
-            csm_refinement_cg_iterations=csm_refinement_cg_iterations,
-            phase_normalize_inputs=phase_normalize_inputs,
-            phase_normalization_shape=phase_normalization_shape,
-            initial_cg_iterations=initial_cg_iterations,
-            initial_cg_regularization=initial_cg_regularization,
-            image_cg_iterations=image_cg_iterations,
-            image_cg_tolerance=image_cg_tolerance,
-            parameter_ranges=parameter_ranges,
-            nonlinear_solver_batch_size=nonlinear_solver_batch_size,
-            weight_scaling=weight_scaling,
-            normalize_inputs=normalize_inputs,
-            use_image_net=use_image_net,
-            use_parameter_net=use_parameter_net,
-            use_dictionary_match=use_dictionary_match,
-            use_signal_feedback=use_signal_feedback,
-            share_parameter_net=share_parameter_net,
+            n_subspace_coefficients=self.acquisition_config.n_subspace_coefficients,
+            n_iterations=self.pinqi_config.n_iterations,
+            n_features_parameter_net=self.pinqi_config.n_features_parameter_net,
+            n_features_image_net=self.pinqi_config.n_features_image_net,
+            csm_refinement_iterations=self.pinqi_config.csm_refinement_iterations,
+            csm_refinement_shape=self.pinqi_config.csm_refinement_shape,
+            csm_refinement_weight=self.pinqi_config.csm_refinement_weight,
+            csm_refinement_cg_iterations=self.pinqi_config.csm_refinement_cg_iterations,
+            phase_normalize_inputs=self.pinqi_config.phase_normalize_inputs,
+            phase_normalization_shape=self.pinqi_config.phase_normalization_shape,
+            initial_cg_iterations=self.pinqi_config.initial_cg_iterations,
+            initial_cg_regularization=self.pinqi_config.initial_cg_regularization,
+            image_cg_iterations=self.pinqi_config.image_cg_iterations,
+            image_cg_tolerance=self.pinqi_config.image_cg_tolerance,
+            parameter_ranges=self.acquisition_config.parameter_ranges,
+            nonlinear_solver_batch_size=self.pinqi_config.nonlinear_solver_batch_size,
+            weight_scaling=self.acquisition_config.weight_scaling,
+            normalize_inputs=self.pinqi_config.normalize_inputs,
+            use_image_net=self.pinqi_config.use_image_net,
+            use_parameter_net=self.pinqi_config.use_parameter_net,
+            use_dictionary_match=self.pinqi_config.use_dictionary_match,
+            use_signal_feedback=self.pinqi_config.use_signal_feedback,
+            share_parameter_net=self.pinqi_config.share_parameter_net,
         )
         self.pinqi_ema = copy.deepcopy(self.pinqi)
         self.pinqi_ema.requires_grad_(False)
         self.pinqi_ema.eval()
         self.baseline = BaselineReconstruction(
             signalmodel=self.signalmodel,
-            parameter_ranges=parameter_ranges,
-            nonlinear_solver_batch_size=nonlinear_solver_batch_size,
+            parameter_ranges=self.acquisition_config.parameter_ranges,
+            nonlinear_solver_batch_size=self.pinqi_config.nonlinear_solver_batch_size,
         )
-        self.validation_metric_totals: dict[str, torch.Tensor] = {}
         self.validation_step_outputs: dict[str, list[ValidationFigureData]] = {}
         self.subspace_gram: SubspaceNonUniformFastFourierOpGramOp | None = None
         self.subspace_gram_scale: torch.Tensor | None = None
@@ -251,7 +227,7 @@ class BaseModule(pl.LightningModule):
     @property
     def n_compressed_coils(self) -> int:
         """Return the effective number of coils after optional compression."""
-        return self.hparams.n_compressed_coils or self.hparams.n_coils
+        return self.acquisition_config.effective_coils
 
     def on_fit_start(self) -> None:
         """Create fixed acquisition operators on the training device."""
@@ -264,8 +240,7 @@ class BaseModule(pl.LightningModule):
         self.setup_acquisition()
 
     def on_validation_epoch_start(self) -> None:
-        """Reset validation accumulators at the start of each validation epoch."""
-        self.validation_metric_totals.clear()
+        """Reset validation figure buffers at the start of each validation epoch."""
         self.validation_step_outputs.clear()
 
     def optimizer_step(
@@ -277,7 +252,7 @@ class BaseModule(pl.LightningModule):
     ) -> None:
         """Run an optimizer update and update EMA weights at the configured interval."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
-        if (self.global_step + 1) % self.hparams.ema_update_interval:
+        if (self.global_step + 1) % self.ema_config.update_interval:
             return
         with torch.no_grad():
             student_state = self.pinqi.state_dict()
@@ -285,7 +260,7 @@ class BaseModule(pl.LightningModule):
             for key, ema_value in ema_state.items():
                 student_value = student_state[key].detach().to(ema_value.device)
                 if torch.is_floating_point(ema_value) or torch.is_complex(ema_value):
-                    ema_value.mul_(self.hparams.ema_decay).add_(student_value, alpha=1.0 - self.hparams.ema_decay)
+                    ema_value.mul_(self.ema_config.decay).add_(student_value, alpha=1.0 - self.ema_config.decay)
                 else:
                     ema_value.copy_(student_value)
         self.pinqi_ema.eval()
@@ -300,7 +275,7 @@ class BaseModule(pl.LightningModule):
             encoding_matrix=self.matrix_size,
             traj=self.acquisition.trajectory.to(self.device),
         )
-        if self.hparams.use_density_compensation:
+        if self.acquisition_config.use_density_compensation:
             weight = self.acquisition.dcf.data.to(self.device)
             subspace_gram = nufft_op.toeplitz(weight=weight, subspace=self.signalmodel.pca, subspace_dim=1)
             noise_subspace_gram = nufft_op.toeplitz(
@@ -314,11 +289,11 @@ class BaseModule(pl.LightningModule):
 
         self.subspace_gram = cast(SubspaceNonUniformFastFourierOpGramOp, subspace_gram)
         self.subspace_gram_scale = (
-            self.estimate_subspace_gram_scale(self.subspace_gram) if self.hparams.weight_scaling else None
+            self.estimate_subspace_gram_scale(self.subspace_gram) if self.acquisition_config.weight_scaling else None
         )
         self.noise_sampler = WhiteKspaceSubspaceRhsNoiseSampler(
             cast(SubspaceNonUniformFastFourierOpGramOp, noise_subspace_gram),
-            n_coils=self.hparams.n_coils,
+            n_coils=self.acquisition_config.n_coils,
         )
 
     def estimate_subspace_gram_scale(self, subspace_gram: SubspaceNonUniformFastFourierOpGramOp) -> torch.Tensor:
@@ -326,7 +301,7 @@ class BaseModule(pl.LightningModule):
         initial_value = torch.randn(
             (
                 1,
-                self.hparams.n_subspace_coefficients,
+                self.acquisition_config.n_subspace_coefficients,
                 self.matrix_size.z,
                 self.matrix_size.y,
                 self.matrix_size.x,
@@ -372,9 +347,9 @@ class BaseModule(pl.LightningModule):
             )
             csm = mr2.algorithms.csm.inati(
                 calibration,
-                smoothing_width=self.hparams.csm_estimation_smoothing_width,
-                n_iterations=self.hparams.csm_estimation_iterations,
-                extrapolate=self.hparams.csm_extrapolate,
+                smoothing_width=self.csm_config.estimation_smoothing_width,
+                n_iterations=self.csm_config.estimation_iterations,
+                extrapolate=self.csm_config.extrapolate,
             )
             csm = torch.where(torch.isfinite(csm), csm, 0.0)
         return csm
@@ -390,7 +365,7 @@ class BaseModule(pl.LightningModule):
         if self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
         csm_initial = csm_initial if csm_initial is not None else self.estimate_initial_csm(coil_rhs)
-        model = self.pinqi_ema if not self.training and self.hparams.ema_eval else self.pinqi
+        model = self.pinqi_ema if not self.training and self.ema_config.eval else self.pinqi
         return model(
             coil_rhs,
             csm_initial,
@@ -418,16 +393,7 @@ class BaseModule(pl.LightningModule):
         predictions: Sequence[ParameterTuple],
         batch: BatchType,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Supervise relaxation maps inside the reference-M0 mask and down-weight M0 outside it.
-
-        The mask keeps tissue above 10% of its per-slice M0 P99. Magnitude-M0
-        MSE uses P90 scaling over scored tissue, weight 0.5 inside and 0.1 outside;
-        the target outside the supplied tissue mask is zero.
-        Physical L1 uses fixed scales of 3 s and 0.2 s. Optional final-map SSIM
-        uses these same display windows; the pointwise physical loss is unclipped.
-        The T2 weight applies to its base and auxiliary terms. Hybrid supervision
-        uses normalized-log L1 for T1 and normalized-log MSE plus auxiliary L1 for T2.
-        """
+        """Supervise relaxation maps inside the reference-M0 mask and down-weight M0 outside it."""
         components = {
             'base': torch.tensor(0.0, device=self.device),
             'l1': torch.tensor(0.0, device=self.device),
@@ -437,50 +403,44 @@ class BaseModule(pl.LightningModule):
         mask = batch['mask'].bool()
         target_t1 = batch['t1']
         target_t2 = batch['t2']
-        parameter_mask = self._parameter_mask(mask, target_t1, target_t2, batch['m0'])
-        has_parameters = bool(parameter_mask.any())
-        # Keep M0 supervision independent of each augmented slice's signal amplitude.
-        spatial_dims = tuple(range(1, parameter_mask.ndim))
-        target_m0 = target_parameters[0].abs()
-        target_m0 = torch.where(mask & torch.isfinite(target_m0), target_m0, 0.0)
-        scales = []
-        for values, scored in zip(target_m0, parameter_mask, strict=True):
-            support = scored if scored.any() else values > 0
-            scales.append(torch.quantile(values[support], 0.9) if support.any() else values.new_tensor(1.0))
-        m0_scale = torch.stack(scales).clamp_min(1e-8).detach()
-        m0_scale = m0_scale.reshape(-1, *([1] * (mask.ndim - 1)))
-        count = parameter_mask.flatten(1).sum(1)
-        scored_slices = count.count_nonzero().clamp_min(1)
+        mask_scored = parameter_mask(mask, target_t1, target_t2, batch['m0'])
+        spatial_dims = tuple(range(1, mask_scored.ndim))
+        target_m0 = torch.where(mask & torch.isfinite(target_parameters[0].abs()), target_parameters[0].abs(), 0.0)
+        scales = [
+            torch.quantile(values[scored], 0.9) if scored.any() else values.new_tensor(1.0)
+            for values, scored in zip(target_m0, mask_scored, strict=True)
+        ]
+        m0_scale = torch.stack(scales).clamp_min(1e-8).detach().reshape(-1, *([1] * (mask.ndim - 1)))
+        count = mask_scored.flatten(1).sum(1).clamp_min(1)
         final_iteration = len(predictions) - 1
-        for iteration, (prediction, weight) in enumerate(zip(predictions, self.hparams.loss_weights, strict=True)):
+        loss_cfg = self.loss_config
+        for iteration, (prediction, weight) in enumerate(zip(predictions, loss_cfg.weights, strict=True)):
             prediction_parameters = tuple(parameter.squeeze(1, 2) for parameter in prediction)
             m0_difference = (prediction_parameters[0].abs() - target_m0) / m0_scale
-            inside_error = torch.where(parameter_mask, m0_difference.square(), 0.0)
-            m0_loss = (inside_error.flatten(1).sum(1) / count.clamp_min(1)).sum() / scored_slices
-            if not has_parameters:
-                relaxation_losses = [m0_loss.new_zeros(())] * 2
-            elif self.hparams.relaxation_loss == 'log_l1':
+            inside_error = torch.where(mask_scored, m0_difference.square(), 0.0)
+            m0_loss = (inside_error.flatten(1).sum(1) / count).mean()
+            if loss_cfg.relaxation_loss == 'log_l1':
                 relaxation_losses = [
-                    torch.nn.functional.l1_loss(prediction[parameter_mask], target[parameter_mask])
+                    torch.nn.functional.l1_loss(prediction[mask_scored], target[mask_scored])
                     for prediction, target in zip(prediction_parameters[1:], target_parameters[1:], strict=True)
                 ]
-            elif self.hparams.relaxation_loss == 'physical_l1':
+            elif loss_cfg.relaxation_loss == 'physical_l1':
                 physical_predictions = self.parameter_transform.normalized_to_physical(*prediction_parameters[1:])
                 relaxation_losses = [
-                    torch.nn.functional.l1_loss(prediction[parameter_mask], target[parameter_mask]) / scale
+                    torch.nn.functional.l1_loss(prediction[mask_scored], target[mask_scored]) / scale
                     for prediction, target, scale in zip(
                         physical_predictions, (target_t1, target_t2), (3.0, 0.2), strict=True
                     )
                 ]
             else:
                 relaxation_losses = [
-                    loss(prediction[parameter_mask], target[parameter_mask])
-                    for prediction, target, loss in zip(
+                    loss_fn(prediction[mask_scored], target[mask_scored])
+                    for prediction, target, loss_fn in zip(
                         prediction_parameters[1:],
                         target_parameters[1:],
                         (
                             torch.nn.functional.l1_loss
-                            if self.hparams.relaxation_loss == 'hybrid'
+                            if loss_cfg.relaxation_loss == 'hybrid'
                             else torch.nn.functional.mse_loss,
                             torch.nn.functional.mse_loss,
                         ),
@@ -489,30 +449,28 @@ class BaseModule(pl.LightningModule):
                 ]
             component_losses = [m0_loss, *relaxation_losses]
             parameter_loss = M0_LOSS_WEIGHT * component_losses[0]
-            parameter_loss = parameter_loss + component_losses[1] + self.hparams.t2_loss_weight * component_losses[2]
-            outside_error = torch.where(parameter_mask, 0.0, m0_difference.square())
-            outside_count = (~parameter_mask).sum(spatial_dims).clamp_min(1)
+            parameter_loss = parameter_loss + component_losses[1] + loss_cfg.t2_weight * component_losses[2]
+            outside_error = torch.where(mask_scored, 0.0, m0_difference.square())
+            outside_count = (~mask_scored).sum(spatial_dims).clamp_min(1)
             loss_outside = (outside_error.sum(spatial_dims) / outside_count).mean()
             components['base'] = components['base'] + weight * (parameter_loss + 0.1 * loss_outside)
             if iteration == final_iteration:
-                component_names = ('m0', 't1', 't2')
-                for name, parameter_loss in zip(component_names, component_losses, strict=True):
-                    components[name] = parameter_loss
+                for name, item_loss in zip(('m0', 't1', 't2'), component_losses, strict=True):
+                    components[name] = item_loss
                 components['outside'] = loss_outside
-        if has_parameters and (self.hparams.loss_l1 or self.hparams.loss_ssim):
+        if loss_cfg.l1_weight or loss_cfg.ssim_weight:
             target_quantitative_parameters = tuple(target[:, None, None] for target in target_parameters[1:])
             prediction_quantitative_parameters = predictions[-1][1:]
-            if self.hparams.loss_l1:
-                # Hybrid uses T1 L1 directly, so retain auxiliary L1 only for T2.
+            if loss_cfg.l1_weight:
                 auxiliary_weights = (
-                    0.0 if self.hparams.relaxation_loss == 'hybrid' else 1.0,
-                    self.hparams.t2_loss_weight,
+                    0.0 if loss_cfg.relaxation_loss == 'hybrid' else 1.0,
+                    loss_cfg.t2_weight,
                 )
                 losses_l1 = (
                     weight
                     * torch.nn.functional.l1_loss(
-                        prediction.squeeze(1, 2)[parameter_mask],
-                        target.squeeze(1, 2)[parameter_mask],
+                        prediction.squeeze(1, 2)[mask_scored],
+                        target.squeeze(1, 2)[mask_scored],
                     )
                     for prediction, target, weight in zip(
                         prediction_quantitative_parameters,
@@ -522,8 +480,8 @@ class BaseModule(pl.LightningModule):
                     )
                 )
                 components['l1'] = sum(losses_l1, start=torch.tensor(0.0, device=self.device))
-            if self.hparams.loss_ssim:
-                if self.hparams.relaxation_loss == 'physical_l1':
+            if loss_cfg.ssim_weight:
+                if loss_cfg.relaxation_loss == 'physical_l1':
                     physical_predictions = self.parameter_transform.normalized_to_physical(
                         *prediction_quantitative_parameters
                     )
@@ -540,14 +498,12 @@ class BaseModule(pl.LightningModule):
                     ssim_targets = target_quantitative_parameters
                     ssim_clamp = (-1.0, 1.0)
                 components['ssim'] = sum(
-                    weight * ssim_loss((prediction,), (target,), parameter_mask, clamp=ssim_clamp)
+                    weight * ssim_loss((prediction,), (target,), mask_scored, clamp=ssim_clamp)
                     for prediction, target, weight in zip(
-                        ssim_predictions, ssim_targets, (1.0, self.hparams.t2_loss_weight), strict=True
+                        ssim_predictions, ssim_targets, (1.0, loss_cfg.t2_weight), strict=True
                     )
                 )
-        loss = (
-            components['base'] + self.hparams.loss_l1 * components['l1'] + self.hparams.loss_ssim * components['ssim']
-        )
+        loss = components['base'] + loss_cfg.l1_weight * components['l1'] + loss_cfg.ssim_weight * components['ssim']
         return loss, components
 
     @staticmethod
@@ -591,7 +547,7 @@ class BaseModule(pl.LightningModule):
         if kspace.shape[1] < n_timepoints:
             raise ValueError('K-space has fewer time points than the signal model.')
         kspace = kspace[:, :n_timepoints]
-        if self.hparams.use_density_compensation:
+        if self.acquisition_config.use_density_compensation:
             (kspace,) = acquisition.dcf.as_operator()(kspace)
         if coilwise:
             coil_rhs_chunks = []
@@ -638,19 +594,7 @@ class BaseModule(pl.LightningModule):
         return parameters[-1], baseline_parameters
 
     def on_validation_epoch_end(self) -> None:
-        """Log scored metrics and validation images."""
-        for key, totals in self.validation_metric_totals.items():
-            total, count = self.trainer.strategy.reduce(totals, reduce_op='sum')
-            if count > 0:
-                value = total / count
-                self.log(
-                    key,
-                    value.sqrt() if '/rmse_' in key else value,
-                    add_dataloader_idx=False,
-                    prog_bar=key in ('val_0/ssim_t1', 'val_0/ssim_t2'),
-                )
-        self.validation_metric_totals.clear()
-
+        """Log validation images to W&B."""
         if not self.trainer.is_global_zero or not isinstance(self.logger, WandbLogger):
             self.validation_step_outputs.clear()
             return
@@ -725,79 +669,16 @@ class BaseModule(pl.LightningModule):
         clip_to_target_range: bool = False,
     ) -> RelaxationTimeValidationResult:
         """Evaluate one relaxation-time map against a reference."""
-        target_map = target.squeeze(1, 2)
-        baseline_map = baseline.squeeze(1, 2)
-        prediction_map = prediction.squeeze(1, 2)
-        target_min = target_map.masked_fill(~metric_mask, torch.inf).flatten(start_dim=1).amin(dim=1)[:, None, None]
-        target_max = target_map.masked_fill(~metric_mask, -torch.inf).flatten(start_dim=1).amax(dim=1)[:, None, None]
-        metric_baseline_map = baseline_map
-        metric_prediction_map = prediction_map
-        if clip_to_target_range:
-            metric_prediction_map = prediction_map.clamp(min=target_min, max=target_max)
-            metric_baseline_map = baseline_map.clamp(min=target_min, max=target_max)
-        target_masked = target_map[metric_mask]
-        baseline_masked = metric_baseline_map[metric_mask]
-        prediction_masked = metric_prediction_map[metric_mask]
-        metric_mask_ssim = metric_mask[:, None]
-        valid_ssim = has_ssim_window(metric_mask_ssim)
-        ssim_count = int(valid_ssim.sum())
-        if ssim_count:
-            target_plot_range = torch.where(metric_mask_ssim, target_map.clamp(*display_range)[:, None], 0.0)
-            baseline_plot_range = torch.where(metric_mask_ssim, metric_baseline_map.clamp(*display_range)[:, None], 0.0)
-            prediction_plot_range = torch.where(
-                metric_mask_ssim, metric_prediction_map.clamp(*display_range)[:, None], 0.0
-            )
-            plot_data_range = torch.tensor(
-                display_range[1] - display_range[0], dtype=target_map.dtype, device=self.device
-            )
-            (ssim_plotrange,) = mr2.operators.functionals.SSIM(
-                target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
-            )(prediction_plot_range)
-            (baseline_ssim_plotrange,) = mr2.operators.functionals.SSIM(
-                target_plot_range, metric_mask_ssim, data_range=plot_data_range, reduction='volume'
-            )(baseline_plot_range)
-            target_target_range = torch.where(metric_mask_ssim, target_map[:, None], 0.0)
-            baseline_target_range = torch.where(metric_mask_ssim, metric_baseline_map[:, None], 0.0)
-            prediction_target_range = torch.where(metric_mask_ssim, metric_prediction_map[:, None], 0.0)
-            target_data_range = (target_max - target_min).clamp_min(torch.finfo(target_map.dtype).eps)[:, None]
-            target_ssim = mr2.operators.functionals.SSIM(
-                target_target_range, metric_mask_ssim, data_range=target_data_range, reduction='volume'
-            )
-            (ssim,) = target_ssim(prediction_target_range)
-            (baseline_ssim,) = target_ssim(baseline_target_range)
-            ssim, baseline_ssim, ssim_plotrange, baseline_ssim_plotrange = (
-                score[valid_ssim].mean() for score in (ssim, baseline_ssim, ssim_plotrange, baseline_ssim_plotrange)
-            )
-        else:
-            ssim = baseline_ssim = ssim_plotrange = baseline_ssim_plotrange = target_map.new_full((), float('nan'))
-        difference = torch.where(metric_mask, metric_prediction_map - target_map, 0.0).flatten(1)
-        baseline_difference = torch.where(metric_mask, metric_baseline_map - target_map, 0.0).flatten(1)
-        counts = metric_mask.flatten(1).sum(1)
-        scored = counts > 0
-        reference_norm = torch.where(metric_mask, target_map, 0.0).flatten(1).norm(dim=1).clamp_min(1e-8)
-        hfen_value, hfen_count = hfen(metric_prediction_map, target_map, metric_mask)
-        baseline_hfen, baseline_hfen_count = hfen(metric_baseline_map, target_map, metric_mask)
         return RelaxationTimeValidationResult(
-            mae=(difference.abs().sum(1)[scored] / counts[scored]).mean(),
-            baseline_mae=(baseline_difference.abs().sum(1)[scored] / counts[scored]).mean(),
-            nrmse=(difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
-            baseline_nrmse=(baseline_difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
-            scored_count=int(scored.sum()),
-            voxel_count=counts.sum(),
-            hfen=hfen_value,
-            baseline_hfen=baseline_hfen,
-            hfen_count=hfen_count,
-            baseline_hfen_count=baseline_hfen_count,
             target=target,
             baseline=baseline,
             prediction=prediction,
-            rmse=torch.sqrt(torch.nn.functional.mse_loss(prediction_masked, target_masked)),
-            baseline_rmse=torch.sqrt(torch.nn.functional.mse_loss(baseline_masked, target_masked)),
-            ssim_count=ssim_count,
-            ssim=ssim,
-            baseline_ssim=baseline_ssim,
-            ssim_plotrange=ssim_plotrange,
-            baseline_ssim_plotrange=baseline_ssim_plotrange,
+            metrics=evaluate_map(
+                prediction, target, metric_mask, display_range, clip_to_target_range=clip_to_target_range
+            ),
+            baseline_metrics=evaluate_map(
+                baseline, target, metric_mask, display_range, clip_to_target_range=clip_to_target_range
+            ),
         )
 
     def evaluate_parameter_validation(
@@ -812,9 +693,6 @@ class BaseModule(pl.LightningModule):
         clip_to_target_range: bool = False,
     ) -> ParameterValidationResult:
         """Evaluate reconstruction quality against reference T1/T2 maps."""
-        target_t1 = reference_t1
-        target_t2 = reference_t2
-
         pred_t1, pred_t2 = self.parameter_transform.normalized_to_physical(
             prediction_parameters[1],
             prediction_parameters[2],
@@ -823,13 +701,12 @@ class BaseModule(pl.LightningModule):
             baseline_parameters[1],
             baseline_parameters[2],
         )
-
-        target_t1_map = target_t1.squeeze(1, 2)
-        target_t2_map = target_t2.squeeze(1, 2)
-        metric_mask = self._parameter_mask(mask, target_t1_map, target_t2_map, reference_m0.squeeze(1, 2))
+        metric_mask = parameter_mask(
+            mask, reference_t1.squeeze(1, 2), reference_t2.squeeze(1, 2), reference_m0.squeeze(1, 2)
+        )
         return ParameterValidationResult(
             t1=self._evaluate_relaxation_time_validation(
-                target_t1,
+                reference_t1,
                 baseline_t1,
                 pred_t1,
                 metric_mask,
@@ -837,7 +714,7 @@ class BaseModule(pl.LightningModule):
                 clip_to_target_range=clip_to_target_range,
             ),
             t2=self._evaluate_relaxation_time_validation(
-                target_t2,
+                reference_t2,
                 baseline_t2,
                 pred_t2,
                 metric_mask,
@@ -847,61 +724,40 @@ class BaseModule(pl.LightningModule):
             metric_mask=metric_mask,
         )
 
-    def parameter_validation_metrics(
-        self,
-        prefix: str,
-        result: ParameterValidationResult,
-    ) -> dict[str, torch.Tensor]:
-        """Return common parameter-validation metrics for one validation loader."""
-        return {
-            f'{prefix}/ssim_t1': result.t1.ssim,
-            f'{prefix}/ssim_t1_baseline': result.t1.baseline_ssim,
-            f'{prefix}/ssim_t1_plotrange': result.t1.ssim_plotrange,
-            f'{prefix}/ssim_t1_baseline_plotrange': result.t1.baseline_ssim_plotrange,
-            f'{prefix}/ssim_t2': result.t2.ssim,
-            f'{prefix}/ssim_t2_baseline': result.t2.baseline_ssim,
-            f'{prefix}/ssim_t2_plotrange': result.t2.ssim_plotrange,
-            f'{prefix}/ssim_t2_baseline_plotrange': result.t2.baseline_ssim_plotrange,
-        }
-
-    def log_scored_slice_metrics(
+    def log_validation_metrics(
         self, prefix: str, result: ParameterValidationResult, *, include_baseline: bool = True
     ) -> None:
-        """Aggregate errors using only the voxels or slices scored by each metric."""
+        """Log validation metrics for T1 and T2."""
+        batch_size = len(result.metric_mask)
         for name, scores in (('t1', result.t1), ('t2', result.t2)):
-            for metric, suffix, score, count in (
-                ('mae', '', scores.mae, scores.scored_count),
-                ('mae', '_baseline', scores.baseline_mae, scores.scored_count),
-                ('nrmse', '', scores.nrmse, scores.scored_count),
-                ('nrmse', '_baseline', scores.baseline_nrmse, scores.scored_count),
-            ):
-                if suffix.startswith('_baseline') and not include_baseline:
-                    continue
-                # Lightning reduces the weighted sum and count across ranks.
-                self.log(
-                    f'{prefix}/{metric}_{name}{suffix}',
-                    score if count else score.new_zeros(()),
-                    batch_size=count,
+            groups = [('', scores.metrics)]
+            if include_baseline:
+                groups.append(('_baseline', scores.baseline_metrics))
+            for suffix, m in groups:
+                self.log_dict(
+                    {
+                        f'{prefix}/mae_{name}{suffix}': m.mae,
+                        f'{prefix}/nrmse_{name}{suffix}': m.nrmse,
+                        f'{prefix}/rmse_{name}{suffix}': m.rmse,
+                        f'{prefix}/hfen_{name}{suffix}': m.hfen,
+                        f'{prefix}/ssim_{name}{suffix}': m.ssim,
+                        f'{prefix}/ssim_{name}{suffix}_plotrange': m.ssim_plotrange,
+                    },
                     on_epoch=True,
                     sync_dist=True,
+                    batch_size=batch_size,
                     add_dataloader_idx=False,
                 )
-            for metric, suffix, score, count in (
-                ('rmse', '', scores.rmse.square(), scores.voxel_count),
-                ('rmse', '_baseline', scores.baseline_rmse.square(), scores.voxel_count),
-                ('hfen', '', scores.hfen, scores.hfen_count),
-                ('hfen', '_baseline', scores.baseline_hfen, scores.baseline_hfen_count),
-                ('ssim', '', scores.ssim, scores.ssim_count),
-                ('ssim', '_baseline', scores.baseline_ssim, scores.ssim_count),
-                ('ssim', '_plotrange', scores.ssim_plotrange, scores.ssim_count),
-                ('ssim', '_baseline_plotrange', scores.baseline_ssim_plotrange, scores.ssim_count),
-            ):
-                if suffix.startswith('_baseline') and not include_baseline:
-                    continue
-                count = torch.as_tensor(count, device=score.device)
-                key = f'{prefix}/{metric}_{name}{suffix}'
-                totals = torch.stack((torch.where(count > 0, score, 0) * count, count)).detach()
-                self.validation_metric_totals.setdefault(key, torch.zeros_like(totals)).add_(totals)
+            if prefix == 'val_0':
+                self.log(
+                    f'{prefix}/ssim_{name}',
+                    scores.metrics.ssim,
+                    on_epoch=True,
+                    sync_dist=True,
+                    batch_size=batch_size,
+                    prog_bar=True,
+                    add_dataloader_idx=False,
+                )
 
     def _store_validation_images(
         self,
@@ -934,7 +790,7 @@ class BaseModule(pl.LightningModule):
         """Run one synthetic validation step."""
         prefix = f'val_{dataloader_idx}'
         coil_rhs, csm_ground_truth = self.simulate_coil_rhs(batch)
-        csm_initial = csm_ground_truth if self.hparams.use_ground_truth_csm else self.estimate_initial_csm(coil_rhs)
+        csm_initial = csm_ground_truth if self.csm_config.use_ground_truth else self.estimate_initial_csm(coil_rhs)
         if self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
@@ -945,17 +801,15 @@ class BaseModule(pl.LightningModule):
         baseline_parameters = self.baseline(rhs, normal_op)
         mask = batch['mask'].bool()
         batch_size = len(mask)
-        target_t1 = batch['t1'][:, None, None]
-        target_t2 = batch['t2'][:, None, None]
         result = self.evaluate_parameter_validation(
             prediction_parameters,
             baseline_parameters,
             mask,
-            target_t1,
-            target_t2,
+            batch['t1'][:, None, None],
+            batch['t2'][:, None, None],
             batch['m0'][:, None, None],
         )
-        self.log_scored_slice_metrics(prefix, result)
+        self.log_validation_metrics(prefix, result)
         self.log_dict(
             {
                 f'{prefix}/loss': loss,
@@ -995,7 +849,7 @@ class BaseModule(pl.LightningModule):
             batch['reference_m0'].to(self.device)[:, None, None],
             clip_to_target_range=True,
         )
-        self.log_scored_slice_metrics(prefix, result)
+        self.log_validation_metrics(prefix, result)
         if batch_idx == 0 and self.trainer.is_global_zero:
             self._store_validation_images(
                 prefix,
@@ -1029,34 +883,11 @@ class BaseModule(pl.LightningModule):
             case _:
                 raise ValueError(f'Unknown validation loader type at index {dataloader_idx}.')
 
-    @staticmethod
-    def _parameter_mask(
-        mask: torch.Tensor,
-        target_t1: torch.Tensor,
-        target_t2: torch.Tensor,
-        target_m0: torch.Tensor,
-    ) -> torch.Tensor:
-        """Keep finite tissue above ten percent of its per-slice reference M0 P99."""
-        magnitude = target_m0.abs()
-        thresholds = torch.stack(
-            [
-                0.1 * torch.quantile(values[valid], 0.99) if valid.any() else values.new_tensor(0.0)
-                for values, valid in zip(magnitude, mask & torch.isfinite(magnitude), strict=True)
-            ]
-        ).detach()
-        thresholds = thresholds.reshape(-1, *([1] * (mask.ndim - 1)))
-        return (
-            mask
-            & torch.isfinite(target_t1)
-            & torch.isfinite(target_t2)
-            & torch.isfinite(magnitude)
-            & (magnitude > thresholds)
-        )
-
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Configure optimizer and learning-rate scheduler."""
-        lr = self.hparams.lr
-        scalar_lr = lr * self.hparams.scalar_lr_multiplier
+        opt_cfg = self.optimizer_config
+        lr = opt_cfg.lr
+        scalar_lr = lr * opt_cfg.scalar_lr_multiplier
         scalar_names = ('lambdas_raw', 'rezero')
         params, scalar_params = [], []
         for name, parameter in self.named_parameters():
@@ -1069,14 +900,13 @@ class BaseModule(pl.LightningModule):
 
         optimizer = torch.optim.AdamW(
             [
-                {'params': params, 'weight_decay': self.hparams.weight_decay, 'lr': lr},
+                {'params': params, 'weight_decay': opt_cfg.weight_decay, 'lr': lr},
                 {'params': scalar_params, 'weight_decay': 0.0, 'lr': scalar_lr},
             ],
-            betas=(0.9 if self.hparams.adam_beta1 is None else self.hparams.adam_beta1, 0.999),
+            betas=(0.9 if opt_cfg.adam_beta1 is None else opt_cfg.adam_beta1, 0.999),
         )
         scheduler: torch.optim.lr_scheduler.LRScheduler
-        if self.hparams.lr_schedule == 'warmup_constant':
-            # LinearLR holds its final factor after the first 10% of updates.
+        if opt_cfg.lr_schedule == 'warmup_constant':
             scheduler = torch.optim.lr_scheduler.LinearLR(
                 optimizer,
                 start_factor=1 / 20,
@@ -1090,7 +920,7 @@ class BaseModule(pl.LightningModule):
                 pct_start=0.1,
                 div_factor=20,
                 final_div_factor=300,
-                cycle_momentum=self.hparams.adam_beta1 is None,
+                cycle_momentum=opt_cfg.adam_beta1 is None,
             )
         return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
 

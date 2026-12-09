@@ -442,5 +442,5 @@ class PGDNetModule(SupervisedModule):
     def configure_optimizers(self) -> torch.optim.Optimizer:
         """Use Adam with one constant learning rate as in the paper."""
         return torch.optim.Adam(
-            [parameter for parameter in self.parameters() if parameter.requires_grad], lr=self.hparams.lr
+            [parameter for parameter in self.parameters() if parameter.requires_grad], lr=self.optimizer_config.lr
         )

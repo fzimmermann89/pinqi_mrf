@@ -48,7 +48,7 @@ def main() -> None:
     )
     basis = module.signalmodel.pca.compression_matrix.mH
     basis = basis.reshape(basis.shape[-2:])
-    n_timepoints, size = len(basis), config['model']['image_size']
+    n_timepoints, size = len(basis), module.acquisition_config.image_size
     # Largest eigenvalue of the per-echo Fourier normal operator by power iteration with explicit
     # transforms. With unit-norm sensitivities it bounds the gradient Lipschitz constant of stage 1.
     with torch.no_grad():

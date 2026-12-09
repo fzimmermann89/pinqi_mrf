@@ -101,7 +101,7 @@ def evaluate(
         'checkpoint': str(checkpoint),
         'epoch': state['epoch'],
         'global_step': state['global_step'],
-        'spokes': model.hparams.n_timepoints,
+        'spokes': model.acquisition_config.n_timepoints,
         'noise': noise,
         'slices': len(dataset),
         'seconds_per_slice_pgdnet': seconds / len(dataset),

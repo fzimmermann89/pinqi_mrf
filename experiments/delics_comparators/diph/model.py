@@ -187,8 +187,8 @@ class DiphModule(BaseModule):
             }
         )
         del self.pinqi, self.pinqi_ema
-        image_size = self.hparams.image_size
-        n_channels = 2 * self.hparams.n_subspace_coefficients
+        image_size = self.acquisition_config.image_size
+        n_channels = 2 * self.acquisition_config.n_subspace_coefficients
         self.denoiser = MRFModel(
             image_size=image_size,
             in_channels=n_channels,
@@ -241,11 +241,11 @@ class DiphModule(BaseModule):
     ) -> None:
         """Update the weights and their exponential moving average."""
         pl.LightningModule.optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure)
-        update_ema(self.denoiser_ema.parameters(), self.denoiser.parameters(), rate=self.hparams.ema_decay)
+        update_ema(self.denoiser_ema.parameters(), self.denoiser.parameters(), rate=self.ema_config.decay)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use AdamW without weight decay and the linear decay of the released training script."""
-        optimizer = torch.optim.AdamW(self.denoiser.parameters(), lr=self.hparams.lr, weight_decay=0.0)
+        optimizer = torch.optim.AdamW(self.denoiser.parameters(), lr=self.optimizer_config.lr, weight_decay=0.0)
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer, lambda step: max(0.0, 1 - step / self.hparams.lr_anneal_steps)
         )

@@ -69,14 +69,17 @@ def main() -> None:
     torch.set_float32_matmul_precision('high')
 
     # Simulate both grids from the released recipe before splitting the mapper inputs.
-    delics = ReleasedDelics(Path(model['reference_dictionary']))
+    acquisition = model['acquisition']
+    delics = ReleasedDelics(Path(acquisition['reference_dictionary']))
     grids = [
-        simulate_dictionary(delics, model['relaxation_bounds'], model['n_timepoints'], recipe['grid_step_ms'], offset)
+        simulate_dictionary(
+            delics, acquisition['relaxation_bounds'], acquisition['n_timepoints'], recipe['grid_step_ms'], offset
+        )
         for offset in (0, recipe['grid_step_ms'] // 2)
     ]
     dictionary, labels = (torch.cat(tensors) for tensors in zip(*grids, strict=True))
     mapper = HydraMapper(
-        n_timepoints=model['n_timepoints'],
+        n_timepoints=acquisition['n_timepoints'],
         lr=recipe['lr'],
         lr_decay_factor=recipe['lr_decay_factor'],
         lr_decay_epochs=recipe['lr_decay_epochs'],

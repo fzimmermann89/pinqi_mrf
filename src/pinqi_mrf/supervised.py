@@ -92,7 +92,7 @@ class SupervisedModule(BaseModule):
                 packed = cached[f'z{slice_index:03d}/frames'][indices]
                 frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
             csm, support = walsh_coil_maps(frames.to(device=self.device, dtype=torch.complex64))
-            if len(csm) != self.hparams.n_coils:
+            if len(csm) != self.acquisition_config.n_coils:
                 raise ValueError('DELICS calibration coil count must equal the BrainWeb coil count.')
             csms.append(csm)
             supports.append(support)
@@ -136,7 +136,7 @@ class SupervisedModule(BaseModule):
             )
         )
         if 'frames' in sample:
-            if self.hparams.use_density_compensation:
+            if self.acquisition_config.use_density_compensation:
                 raise ValueError('Full-frame preparation currently requires use_density_compensation=False.')
             if self._frame_preparation is None:
                 self._frame_preparation = DelicsFramePreparation(nufft, basis)
@@ -154,7 +154,7 @@ class SupervisedModule(BaseModule):
                 self._set_brainweb_csms(synthetic)
             rhs_synthetic, csm_true = self.simulate_coil_rhs(synthetic)
             synthetic['csm'] = (
-                csm_true if self.hparams.use_ground_truth_csm else self.estimate_initial_csm(rhs_synthetic)
+                csm_true if self.csm_config.use_ground_truth else self.estimate_initial_csm(rhs_synthetic)
             )
             batch['synthetic_rhs'] = rhs_synthetic
         return batch
@@ -226,7 +226,7 @@ class SupervisedModule(BaseModule):
                 batch['reference_m0'].to(self.device)[:, None, None],
                 clip_to_target_range=clipped,
             )
-            self.log_scored_slice_metrics(metric_prefix, result)
+            self.log_validation_metrics(metric_prefix, result)
             if not clipped and batch_idx == 0 and self.trainer.is_global_zero:
                 self._store_validation_images(
                     prefix,

@@ -10,6 +10,7 @@ import h5py
 import torch
 from subspace_modl import MoDLModule
 
+from pinqi_mrf.config import AcquisitionConfig, PINQIModelConfig
 from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.pinqi import PINQI
 from pinqi_mrf.supervised import SupervisedModule
@@ -55,16 +56,18 @@ def evaluate(
     # Canonical module for the CG reference and the shared metrics only. Its Toeplitz
     # operator and untrained network take no part in the MoDL reconstruction.
     control = SupervisedModule(
-        reference_dictionary=hparams.reference_dictionary,
-        relaxation_bounds=hparams.relaxation_bounds,
-        parameter_ranges=hparams.parameter_ranges,
-        n_subspace_coefficients=hparams.n_subspace_coefficients,
-        n_timepoints=hparams.n_timepoints,
-        image_size=hparams.image_size,
-        n_readout_samples=hparams.n_readout_samples,
-        n_coils=8,
-        n_compressed_coils=8,
-        nonlinear_solver_batch_size=hparams.nonlinear_solver_batch_size,
+        acquisition=AcquisitionConfig(
+            reference_dictionary=hparams.reference_dictionary,
+            relaxation_bounds=hparams.relaxation_bounds,
+            parameter_ranges=hparams.parameter_ranges,
+            n_subspace_coefficients=hparams.n_subspace_coefficients,
+            n_timepoints=hparams.n_timepoints,
+            image_size=hparams.image_size,
+            n_readout_samples=hparams.n_readout_samples,
+            n_coils=8,
+            n_compressed_coils=8,
+        ),
+        pinqi=PINQIModelConfig(nonlinear_solver_batch_size=hparams.nonlinear_solver_batch_size),
     )
     control = control.cuda().eval()
     control.setup_acquisition()
