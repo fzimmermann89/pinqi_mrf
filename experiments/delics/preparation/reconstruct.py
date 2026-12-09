@@ -21,7 +21,7 @@ import h5py
 import mr2
 import numpy as np
 import torch
-from einops import einsum, rearrange
+from einops import rearrange
 from scipy import ndimage
 from scipy.io import loadmat
 from tqdm import tqdm
@@ -41,6 +41,7 @@ LAMBDA_CSM = 0.005  # distance from the coil-sensitivity range
 LAMBDA_MASK = 0.03  # Tikhonov weight outside the head
 LAMBDA_GLOBAL = 1e-6  # Tikhonov weight everywhere
 ROVIR_REG = 1.0  # background-covariance loading relative to its mean power
+SMOOTHING = mr2.data.SpatialDimension(1, 31, 31)  # Walsh coil-map window (z, y, x)
 GRE_FOV_MM = 440.0
 SLAB_WIDTH = 3  # mm, one voxel per mm
 # Slab centres lie between voxels. The profile sampled at offsets +-0.5 and +-1.5 gives weights
@@ -146,32 +147,13 @@ def head_penalty(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> torc
     return penalty
 
 
-def inati(image: torch.Tensor, width: int = 31) -> torch.Tensor:
-    """Covariance-based Inati coil maps (2013) for one slab (coil, 1, y, x).
-
-    This is the method the references were built with; mr2's inati is the iterative 2014 variant.
-    """
-    half = width // 2
-    padded = torch.nn.functional.pad(image, (half, half, half, half, 0, 0), mode='replicate')
-    windows = mr2.utils.sliding_window(padded, (1, width, width), dim=(-3, -2, -1)).flatten(-3)
-    covariance = einsum(windows.conj(), windows, '... c1 w, ... c2 w -> ... c1 c2')
-    vector = windows.sum(dim=-1)
-    vector /= vector.norm(dim=-1, keepdim=True) + 1e-8
-    for _ in range(10):  # power iterations for the dominant eigenvector
-        vector = einsum(covariance, vector, '... c1 c2, ... c2 -> ... c1')
-        vector /= vector.norm(dim=-1, keepdim=True) + 1e-8
-    phase = einsum(windows, vector, '... c w, ... c -> ... w').sum(-1)
-    phase /= phase.abs() + 1e-8
-    return einsum(vector.conj(), phase, '... c, ... -> c ...')
-
-
 def coil_maps(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> mr2.operators.SensitivityOp:
-    """Estimate Inati coil maps per slab from the first subspace coefficient of the adjoint."""
+    """Estimate Walsh coil maps per slab from the first subspace coefficient of the adjoint."""
     csm = torch.empty(1, *rhs.shape[-4:], dtype=torch.complex64)
     for z in tqdm(range(rhs.shape[-3]), leave=False):
         coefficient = pca(rhs[..., z, None, :, :].flatten(0, 1).moveaxis(0, -1))[0][..., 0]
         coefficient /= coefficient.abs().max()
-        csm[0, :, z] = inati(coefficient).squeeze()
+        csm[0, :, z] = mr2.algorithms.csm.walsh(coefficient, SMOOTHING).squeeze()
     return mr2.operators.SensitivityOp(csm)
 
 
