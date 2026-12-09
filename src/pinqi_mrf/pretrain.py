@@ -48,14 +48,7 @@ class PretrainModule(BaseModule):
         """Run one training step."""
         coil_rhs, csm_ground_truth = self.simulate_coil_rhs(batch)
         csm_initial = csm_ground_truth if self.hparams.use_ground_truth_csm else self.estimate_initial_csm(coil_rhs)
-        if self.global_step % 10 == 0:
-            self.log_csm_diagnostics(csm_initial, prefix='debug/train/csm')
         _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial)
-        loss, components = self.supervised_parameter_loss(parameters, batch)
+        loss, _components = self.supervised_parameter_loss(parameters, batch)
         self.log('train/loss', loss, on_epoch=True, prog_bar=True)  # on_step is true automatically in training_step
-        if self.global_step % 10 == 0:
-            self.log_dict(
-                {f'debug/train/loss_{key}': value for key, value in components.items()},
-                on_epoch=False,
-            )
         return loss

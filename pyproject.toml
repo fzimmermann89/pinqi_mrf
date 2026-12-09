@@ -17,7 +17,6 @@ dependencies = [
     "matplotlib>=3.8",
     "mrtwo>=0.261029",
     "numpy>=1.23,<3.0",
-    "packaging>=20.0",
     "scipy>=1.15",
     "torch>=2.3.1",
     "torchvision>=0.18.1",

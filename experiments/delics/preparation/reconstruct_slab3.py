@@ -5,23 +5,17 @@
 import argparse
 import copy
 import gc
-import hashlib
 import importlib
 import json
-import math
 import resource
 import socket
-import subprocess
 import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TypeVar
-from uuid import uuid4
 
 import h5py
 import mrpro
@@ -56,34 +50,6 @@ parser.add_argument('--n_iterations', type=int, default=15)
 
 
 args = parser.parse_args()
-for name in ('lambda_perp', 'lambda_mask', 'lambda_global', 'lambda_csm'):
-    if not math.isfinite(getattr(args, name)):
-        parser.error(f'--{name} must be finite')
-if args.batchsize <= 0 or 500 % args.batchsize:
-    parser.error('--batchsize must be a positive divisor of 500')
-if args.n_iterations < 1:
-    parser.error('--n_iterations must be positive')
-if args.n_compressed_coils < 8:
-    parser.error('--n_compressed_coils must retain at least eight coils for reference fitting')
-
-# Check provenance before starting the expensive reconstruction.
-mrpro_source = Path(mrpro.__file__).resolve().parent
-try:
-    mrpro_git = ['git', '-C', str(mrpro_source)]
-    subprocess.run(  # noqa: S603
-        [*mrpro_git, 'ls-files', '--error-unmatch', '__init__.py'],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    subprocess.run([*mrpro_git, 'diff', '--quiet', 'HEAD', '--', '.'], check=True)  # noqa: S603
-    mrpro_commit = subprocess.check_output(  # noqa: S603
-        [*mrpro_git, 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL
-    ).strip()
-except subprocess.CalledProcessError:
-    raise SystemExit('Install MRpro from a clean source checkout before reconstructing.') from None
-if mrpro_commit != '4d201903d841de70dddc9d55595c9f4c0cf5ddff':
-    raise SystemExit('Check out the MRpro revision specified in the preparation README.')
 
 input_path = args.input_path
 output_path = args.output_path
@@ -113,16 +79,15 @@ keep_top_mm, n_keep = 30.0, 40  # saved: 40 slabs, the first centred at least 30
 def load(
     path: Path,
     case: str = 'case000',
-) -> tuple[mrpro.data.KData, mrpro.data.DcfData, mrpro.data.KNoise, str]:
-    """Load the 3D acquisition, density weights, noise and trajectory digest."""
+) -> tuple[mrpro.data.KData, mrpro.data.DcfData, mrpro.data.KNoise]:
+    """Load the 3D acquisition, density weights, and noise."""
     matrix = mrpro.data.SpatialDimension(256, 256, 256)
 
     noise = torch.as_tensor(np.load(path / f'training/{case}/noise.npy'), dtype=torch.complex64)
     noise = rearrange(noise, 'coil k0 -> 1 coil 1 1 k0')
     knoise = mrpro.data.KNoise(noise)
 
-    trajectory_bytes = (path / 'shared/traj_grp48_inacc1.mat').read_bytes()
-    f = loadmat(BytesIO(trajectory_bytes))
+    f = loadmat(path / 'shared/traj_grp48_inacc1.mat')
     dcf = torch.as_tensor(rearrange(f['DCF'], 'k0 repeat tr ->  1 1  repeat tr k0'))
     dcf_data = mrpro.data.DcfData(dcf).rearrange('... coil k2 k1 k0-> (k1 ...) coil 1 k2 k0 ')
 
@@ -146,11 +111,11 @@ def load(
     )
     kdata = kdata.rearrange('... coil k2 k1 k0-> (k1 ...) coil 1 k2 k0 ')
 
-    return kdata, dcf_data, knoise, hashlib.sha256(trajectory_bytes).hexdigest()
+    return kdata, dcf_data, knoise
 
 
 print(f'Loading data ({input_path!s}, {case}) ...')
-kdata, dcf_data, knoise, trajectory_sha256 = load(input_path, case)
+kdata, dcf_data, knoise = load(input_path, case)
 print('Whitening & Compressing coils...')
 kdata = kdata.prewhiten(knoise)
 
@@ -341,19 +306,14 @@ def create_proj(device: torch.device, input_shape: mrpro.data.SpatialDimension) 
 print('Creating dictionary...')
 
 
-def create_subspace(n_components: int) -> tuple[mrpro.operators.PCACompressionOp, str]:
-    """Build the temporal PCA basis and hash the dictionary used for it."""
-    dictionary_bytes = dictionary_path.read_bytes()
-    signals = loadmat(BytesIO(dictionary_bytes), variable_names=['I_two'])['I_two']
-    if signals.shape[-1] != 500 or not np.isfinite(signals).all() or signals.real.any():
-        raise ValueError('Expected a 500-frame, purely imaginary two-train dictionary')
+def create_subspace(n_components: int) -> mrpro.operators.PCACompressionOp:
+    """Build the temporal PCA basis from the dictionary."""
+    signals = loadmat(dictionary_path, variable_names=['I_two'])['I_two']
     d = torch.from_numpy(np.ascontiguousarray(signals.reshape(-1, 500))).to(device='cuda', dtype=torch.complex64)
-    return mrpro.operators.PCACompressionOp(d, n_components, centering=False).cpu(), hashlib.sha256(
-        dictionary_bytes
-    ).hexdigest()
+    return mrpro.operators.PCACompressionOp(d, n_components, centering=False).cpu()
 
 
-pca, dictionary_sha256 = create_subspace(n_components)
+pca = create_subspace(n_components)
 
 
 print('Prepare batching...')
@@ -614,9 +574,6 @@ def write_slices(f: h5py.File, solution: torch.Tensor) -> None:
     )  # from isocentre, + = towards vertex
 
 
-source_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-
-
 print('Running optimization...')
 start_time = time.perf_counter()
 with torch.inference_mode():
@@ -626,56 +583,46 @@ solve_seconds = time.perf_counter() - start_time
 
 print('Saving results...')
 print(f'Saving to {out_file}')
-with TemporaryDirectory(dir=out_file.parent) as temp:
-    partial_file = Path(temp) / out_file.name
-    with h5py.File(partial_file, 'x') as f:
-        write_slices(f, res)
+with h5py.File(out_file, 'w') as f:
+    write_slices(f, res)
 
-        f.create_dataset(
-            'coil_compression',
-            data=rovir.matrix.cpu().resolve_conj().numpy(),
-            dtype=np.complex64,
-        )
-        f.attrs['gre_rovir_roi_definition'] = '30 GRE slices ending at the vertex, historical head-centred in-plane box'
-        f.attrs['rovir_reg'] = rovir_reg
-        f.attrs['gre_vertex_mm'] = vertex_mm
-        f.attrs['fov_shift_mm'] = fov_shift
-        f.attrs['slice_profile'] = '0.5 1 1 0.5 per voxel, centres between voxels'
-        f.attrs['case'] = case
-        f.attrs['reconstruction_id'] = uuid4().hex
-        f.attrs['lambda_perp'] = lambda_perp
-        f.attrs['lambda_mask'] = lambda_mask
-        f.attrs['lambda_global'] = lambda_global
-        f.attrs['lambda_csm'] = lambda_csm
-        f.attrs['batchsize'] = batchsize
-        f.attrs['n_compressed_coils'] = n_compressed_coils
-        f.attrs['n_components'] = n_components
-        f.attrs['n_iterations'] = n_iterations
-        f.attrs['slice_width'] = slice_width
-        f.attrs['sigma_max'] = sigma_max
-        #
+    f.create_dataset(
+        'coil_compression',
+        data=rovir.matrix.cpu().resolve_conj().numpy(),
+        dtype=np.complex64,
+    )
+    f.attrs['gre_rovir_roi_definition'] = '30 GRE slices ending at the vertex, historical head-centred in-plane box'
+    f.attrs['rovir_reg'] = rovir_reg
+    f.attrs['gre_vertex_mm'] = vertex_mm
+    f.attrs['fov_shift_mm'] = fov_shift
+    f.attrs['slice_profile'] = '0.5 1 1 0.5 per voxel, centres between voxels'
+    f.attrs['case'] = case
+    f.attrs['lambda_perp'] = lambda_perp
+    f.attrs['lambda_mask'] = lambda_mask
+    f.attrs['lambda_global'] = lambda_global
+    f.attrs['lambda_csm'] = lambda_csm
+    f.attrs['batchsize'] = batchsize
+    f.attrs['n_compressed_coils'] = n_compressed_coils
+    f.attrs['n_components'] = n_components
+    f.attrs['n_iterations'] = n_iterations
+    f.attrs['slice_width'] = slice_width
+    f.attrs['sigma_max'] = sigma_max
 
-        f.attrs['solve_slab_count'] = len(shifts)
-        f.create_dataset('gre_rovir_roi', data=gre_roi.cpu().numpy(), compression='lzf')
-        f.create_dataset('relative_cg_residual', data=cg_log['relative_residual'])
-        for key in ('alpha', 'beta', 'curvature', 'seconds', 'operator_seconds'):
-            f.create_dataset(f'cg_{key}', data=cg_log[key])
-        f.attrs['solve_seconds'] = solve_seconds
-        f.attrs['peak_rss_gib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
-        f.attrs['peak_gpu_gib'] = max(torch.cuda.max_memory_allocated(d) for d in devices) / 2**30
-        f.attrs['n_gpus'] = len(devices)
-        f.attrs['host'] = socket.gethostname()
-        f.attrs['gpu'] = torch.cuda.get_device_name()
-        f.attrs['true_relative_cg_residual'] = true_relative_residual
-        f.attrs['complete'] = True
-        f.attrs['command'] = json.dumps(sys.argv)
-        f.attrs['source_sha256'] = source_sha256
-        f.attrs['torch_version'] = str(torch.__version__)
-        f.attrs['mrpro_commit'] = mrpro_commit
-        f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
-        f.attrs['preceding_trains_in_dictionary'] = 2
-        f.attrs['dictionary_sha256'] = dictionary_sha256
-        f.attrs['trajectory_sha256'] = trajectory_sha256
-        f.attrs['acquired_frames'] = '0:500; no stored frames discarded'
-        f.attrs['acquired_groups'] = '0:48; shared temporal signal across groups'
-    out_file.hardlink_to(partial_file)
+    f.attrs['solve_slab_count'] = len(shifts)
+    f.create_dataset('gre_rovir_roi', data=gre_roi.cpu().numpy(), compression='lzf')
+    f.create_dataset('relative_cg_residual', data=cg_log['relative_residual'])
+    for key in ('alpha', 'beta', 'curvature', 'seconds', 'operator_seconds'):
+        f.create_dataset(f'cg_{key}', data=cg_log[key])
+    f.attrs['solve_seconds'] = solve_seconds
+    f.attrs['peak_rss_gib'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+    f.attrs['peak_gpu_gib'] = max(torch.cuda.max_memory_allocated(d) for d in devices) / 2**30
+    f.attrs['n_gpus'] = len(devices)
+    f.attrs['host'] = socket.gethostname()
+    f.attrs['gpu'] = torch.cuda.get_device_name()
+    f.attrs['true_relative_cg_residual'] = true_relative_residual
+    f.attrs['command'] = json.dumps(sys.argv)
+    f.attrs['torch_version'] = str(torch.__version__)
+    f.attrs['temporal_dictionary'] = str(dictionary_path) + ':I_two'
+    f.attrs['preceding_trains_in_dictionary'] = 2
+    f.attrs['acquired_frames'] = '0:500; no stored frames discarded'
+    f.attrs['acquired_groups'] = '0:48; shared temporal signal across groups'

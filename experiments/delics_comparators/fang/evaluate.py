@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from fang import FangModule
 
-from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.train import BaseModule
 
 
@@ -55,7 +55,6 @@ def evaluate(index: int, root: Path, checkpoint: Path, folder: Path, noise: floa
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
-    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     output.mkdir(parents=True, exist_ok=False)
     rows = []
     maps: dict[str, list[np.ndarray]] = {'t1': [], 't2': []}

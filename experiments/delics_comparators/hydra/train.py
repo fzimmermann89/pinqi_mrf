@@ -82,7 +82,6 @@ def main() -> None:
         lr_decay_epochs=recipe['lr_decay_epochs'],
         kernel_weight_decay=recipe['kernel_weight_decay'],
         head_max_norm=recipe['head_max_norm'],
-        dictionary_sha256=delics.dictionary_sha256,
     )
     imaginary_fraction, reference_correlation = mapper.set_phase_reference(dictionary)
     if not math.isfinite(reference_correlation) or reference_correlation < 1e-6:

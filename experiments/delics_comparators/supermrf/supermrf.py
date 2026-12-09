@@ -17,7 +17,7 @@ from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from mr2.utils.filters import uniform_filter
 
-from pinqi_mrf.data import DelicsRadialReferenceBatch, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialReferenceBatch
 from pinqi_mrf.train import BaseModule
 
 
@@ -162,7 +162,6 @@ class SuperMRFModule(BaseModule):
         if getattr(data, 'brainweb_loss_weight', 0):
             raise ValueError('SuperMRF is trained on DELICS only; set brainweb_loss_weight to 0.')
         dataset = data.delics_train_dataset
-        check_cache_dictionaries(dataset.files, self.reference_dictionary_sha256)
         if torch.isfinite(self.scales).all():
             return
         values: list[list[torch.Tensor]] = [[], [], []]
@@ -181,9 +180,7 @@ class SuperMRFModule(BaseModule):
         self.scales.copy_(torch.tensor(scales, dtype=torch.float32))
 
     def on_validation_start(self) -> None:
-        """Check the radial caches without initializing Toeplitz operators."""
-        data = cast(Any, self.trainer).datamodule
-        check_cache_dictionaries(data.delics_val_dataset.files, self.reference_dictionary_sha256)
+        """Skip Toeplitz operator setup during validation."""
 
     def encoding(
         self,

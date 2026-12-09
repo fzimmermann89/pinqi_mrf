@@ -3,10 +3,7 @@
 """Generate 500 acquired echoes after two preceding DELICS RF trains."""
 
 import argparse
-import hashlib
-from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -23,13 +20,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
-    source_bytes = args.source.read_bytes()
-    source = loadmat(BytesIO(source_bytes))
-    if source['FA'].size != 500 or source['OR'].size != 1 or np.any(source['OR']):
-        raise ValueError('Expected a 500-position dictionary with one zero off-resonance entry')
-    shape = (source['T1'].size, source['T2'].size, 1, 500)
-    if source['I_a'].shape != shape or source['I_b'].shape != shape:
-        raise ValueError(f'Expected both control tables to have shape {shape}')
+    source = loadmat(args.source)
     device = torch.device('cuda')
     fa = torch.as_tensor(np.deg2rad(source['FA'].ravel()), device=device)
     phase = torch.as_tensor(np.deg2rad(source['FA_i'].ravel().astype(np.float64)), device=device)
@@ -70,15 +61,9 @@ def main() -> None:
         TI_ms=15.0,
         preceding_trains=2,
         boundary_state='longitudinal Z0 only',
-        release_sha256=hashlib.sha256(source_bytes).hexdigest(),
-        generator_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         control_relative_errors=metrics,
     )
-    with TemporaryDirectory(dir=args.output.parent) as temp:
-        partial = Path(temp) / args.output.name
-        with partial.open('xb') as stream:
-            savemat(stream, output, appendmat=False)
-        args.output.hardlink_to(partial)
+    savemat(args.output, output, appendmat=False)
 
 
 if __name__ == '__main__':

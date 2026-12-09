@@ -1,7 +1,5 @@
 """Signal models for PINQI-MRF development."""
 
-import hashlib
-from io import BytesIO
 from pathlib import Path
 
 import einops
@@ -61,26 +59,6 @@ class SubspaceLookup(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
                     f'got ({minimum}, {maximum}).'
                 )
         self.parameter_transform = parameter_transform
-        if isinstance(signalmodel, ReleasedDelics):
-            endpoints = parameter_transform.normalized_to_physical(
-                *(
-                    axis.new_tensor((minimum, maximum))
-                    for axis, (minimum, maximum, _) in zip(
-                        (signalmodel.t1, signalmodel.t2), parameter_ranges, strict=True
-                    )
-                )
-            )
-            for name, grid, axis in zip(('T1', 'T2'), endpoints, (signalmodel.t1, signalmodel.t2), strict=True):
-                bounds = axis[[0, -1]]
-                # The float32 log/exp transform can round an otherwise matching endpoint.
-                beyond = torch.stack((grid[0] < bounds[0], grid[1] > bounds[1]))
-                if (
-                    not grid.isfinite().all()
-                    or (beyond & ~torch.isclose(grid, bounds, rtol=16 * torch.finfo(axis.dtype).eps, atol=0)).any()
-                ):
-                    raise ValueError(
-                        f'The {name} lookup range {grid.tolist()} s exceeds the dictionary {bounds.tolist()} s.'
-                    )
 
         def simulate_unit_scale(*parameters: torch.Tensor) -> tuple[torch.Tensor]:
             relaxation_times = self.parameter_transform.normalized_to_physical(*parameters)
@@ -162,22 +140,11 @@ class ReleasedDelics(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch
     def __init__(self, path: Path | str) -> None:
         """Load the reference dictionary without changing its sequence history."""
         super().__init__()
-        contents = Path(path).read_bytes()
-        self.dictionary_sha256 = hashlib.sha256(contents).hexdigest()
-        data = loadmat(BytesIO(contents), variable_names=['T1', 'T2', 'I_two'])
-        table = data['I_two']
+        data = loadmat(path, variable_names=['T1', 'T2', 'I_two'])
         t1, t2 = (torch.from_numpy(data[name].ravel().copy()).float() / 1000 for name in ('T1', 'T2'))
-        if table.shape != (len(t1), len(t2), 1, 500):
-            raise ValueError('The DELICS dictionary must have shape (T1, T2, 1, 500).')
-        for name, axis in (('T1', t1), ('T2', t2)):
-            if axis.numel() < 2 or not torch.isfinite(axis).all() or not (axis.diff() > 0).all():
-                raise ValueError(f'The DELICS dictionary {name} axis must be finite and strictly increasing.')
         self.register_buffer('t1', t1)
         self.register_buffer('t2', t2)
-        signals = torch.from_numpy(table[:, :, 0].copy()).to(torch.complex64)
-        if not torch.isfinite(signals).all():
-            raise ValueError('The DELICS dictionary contains nonfinite fingerprints.')
-        self.register_buffer('signals', signals)
+        self.register_buffer('signals', torch.from_numpy(data['I_two'][:, :, 0].copy()).to(torch.complex64))
 
     def forward(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> tuple[torch.Tensor]:
         """Interpolate neighbouring physical entries and apply complex M0."""

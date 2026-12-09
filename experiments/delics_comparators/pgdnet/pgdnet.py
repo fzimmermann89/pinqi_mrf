@@ -242,39 +242,22 @@ class PGDNetModule(SupervisedModule):
         self.decoder_is_trained = decoder_checkpoint is not None
         if decoder_checkpoint is not None:
             state = torch.load(decoder_checkpoint, map_location='cpu', weights_only=True)
-            self.check_decoder(state['basis'], state['log_bounds'], decoder)
             decoder.load_state_dict(state)
         self.pgdnet = PGDNet(decoder, n_stages, n_features_encoder, map_scales)
-        self.encoder_cases: tuple[set[str], set[str]] | None = None
         if encoder_checkpoint is not None:
             checkpoint = torch.load(encoder_checkpoint, map_location='cpu', weights_only=False)
             state = checkpoint['state_dict']
-            self.check_decoder(state['pgdnet.decoder.basis'], state['pgdnet.decoder.log_bounds'], decoder)
             prefix = 'pgdnet.encoder.'
             self.pgdnet.encoder.load_state_dict(
                 {key.removeprefix(prefix): value for key, value in state.items() if key.startswith(prefix)}
             )
-            data = checkpoint['datamodule_hyper_parameters']
-            self.encoder_cases = set(data['train_case_ids']), set(data['val_case_ids'])
         self.encoding: tuple[mr2.operators.NonUniformFastFourierOp, mr2.operators.LinearOperator, float] | None = None
 
-    @staticmethod
-    def check_decoder(basis: torch.Tensor, log_bounds: torch.Tensor, decoder: BlochDecoder) -> None:
-        """Reject weights trained for another temporal subspace or relaxation range."""
-        if basis.shape != decoder.basis.shape or not torch.allclose(basis, decoder.basis, atol=1e-2):
-            raise ValueError('The checkpoint was trained for another temporal subspace.')
-        if not torch.allclose(log_bounds, decoder.log_bounds):
-            raise ValueError('The checkpoint was trained for other relaxation bounds.')
-
     def on_fit_start(self) -> None:
-        """Refuse an untrained decoder and an encoder initialization from another fold."""
+        """Refuse an untrained decoder."""
         super().on_fit_start()
         if not self.decoder_is_trained and self.trainer.ckpt_path is None:
             raise ValueError('Training requires decoder_checkpoint; the decoder is frozen.')
-        if self.encoder_cases is not None:
-            data = cast(Any, self.trainer).datamodule
-            if self.encoder_cases != (set(data.train_case_ids), set(data.delics_val_case_ids)):
-                raise ValueError('encoder_checkpoint was trained on another fold.')
 
     def optimizer_step(
         self,

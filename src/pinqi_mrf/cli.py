@@ -6,14 +6,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
-os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
-os.environ['OMP_NUM_THREADS'] = '1'
-os.environ['MKL_NUM_THREADS'] = '1'
-os.environ['OPENBLAS_NUM_THREADS'] = '1'
-os.environ['PYTORCH_ALLOC_CONF'] = 'expandable_segments:True'
-os.environ['MPLBACKEND'] = 'Agg'
-os.environ['NCCL_P2P_DISABLE'] = '1'
-
 import lightning.pytorch as pl
 import matplotlib
 import torch
@@ -27,12 +19,6 @@ from pinqi_mrf.finetune import FineTuneModule
 from pinqi_mrf.pretrain import PretrainModule
 from pinqi_mrf.supervised import SupervisedDataModule, SupervisedModule
 from pinqi_mrf.train import LogLambdasCallback
-
-matplotlib.use('Agg')
-torch.set_num_threads(4)
-torch.set_float32_matmul_precision('high')
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
 
 
 class CheckpointDirSaveConfigCallback(SaveConfigCallback):
@@ -115,12 +101,6 @@ class PinqiLightningCLI(LightningCLI):
         config = getattr(self.config, self.subcommand)
         budget = config.activation_memory_budget
         if budget is not None:
-            if not 0 <= budget <= 1:
-                raise ValueError('activation_memory_budget must be between zero and one.')
-            if not hasattr(torch._functorch.config, 'activation_memory_budget'):
-                raise ValueError(
-                    'This PyTorch build does not support activation_memory_budget. Upgrade PyTorch or unset it.'
-                )
             torch._functorch.config.activation_memory_budget = budget
         run_id = datetime.now(UTC).strftime('%Y%m%d-%H%M%S')
         if self.subcommand == 'supervised':
@@ -231,6 +211,18 @@ class PinqiTrainer(pl.Trainer):
 
 def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:
     """Run the CLI."""
+    os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
+    os.environ['OMP_NUM_THREADS'] = '1'
+    os.environ['MKL_NUM_THREADS'] = '1'
+    os.environ['OPENBLAS_NUM_THREADS'] = '1'
+    os.environ['PYTORCH_ALLOC_CONF'] = 'expandable_segments:True'
+    os.environ['MPLBACKEND'] = 'Agg'
+    os.environ['NCCL_P2P_DISABLE'] = '1'
+    matplotlib.use('Agg')
+    torch.set_num_threads(4)
+    torch.set_float32_matmul_precision('high')
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     cli_type(
         PretrainModule,
         PretrainDataModule,

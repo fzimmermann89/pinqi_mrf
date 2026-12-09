@@ -14,7 +14,8 @@ import torch
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import create_radial_trajectory
-from pinqi_mrf.data import DelicsRadialReferenceBatch, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.metrics import hfen
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
 from pinqi_mrf.train import BaseModule, RelaxationTimeValidationResult
@@ -96,7 +97,7 @@ class FangModule(pl.LightningModule):
     """
 
     hparams: Any
-    _hfen = staticmethod(BaseModule._hfen)
+    _hfen = staticmethod(hfen)
 
     def __init__(
         self,
@@ -146,7 +147,6 @@ class FangModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         signal = ReleasedDelics(reference_dictionary) if reference_dictionary else mr2.operators.models.NeuroMRF()
-        self.reference_dictionary_sha256 = signal.dictionary_sha256 if isinstance(signal, ReleasedDelics) else None
         signalmodel = SubspaceLookup(
             signalmodel=signal,
             n_subspace_coefficients=n_subspace_coefficients,
@@ -167,32 +167,6 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
-
-    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Record the dictionary that produced the checkpointed basis."""
-        checkpoint['reference_dictionary_sha256'] = self.reference_dictionary_sha256
-
-    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Reject a dictionary change before restoring the saved basis."""
-        if 'reference_dictionary_sha256' in checkpoint:
-            if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
-                raise ValueError('The Fang checkpoint uses a different DELICS dictionary.')
-        else:
-            basis = checkpoint['state_dict']['basis'].to(self.basis)
-            if basis.shape != self.basis.shape or not torch.allclose(basis, self.basis, atol=1e-5):
-                raise ValueError('The Fang checkpoint uses a different temporal basis.')
-
-    def on_fit_start(self) -> None:
-        """Check the radial caches before training."""
-        data = cast(Any, self.trainer).datamodule
-        if data.frame_folder is None:
-            raise ValueError('Fang training requires data.frame_folder.')
-        check_cache_dictionaries(data.delics_train_dataset.files, self.reference_dictionary_sha256)
-
-    def on_validation_start(self) -> None:
-        """Check the radial caches before validation."""
-        data = cast(Any, self.trainer).datamodule
-        check_cache_dictionaries(data.delics_val_dataset.files, self.reference_dictionary_sha256)
 
     @torch.no_grad()
     def features(self, kspace: torch.Tensor) -> torch.Tensor:

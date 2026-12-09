@@ -303,25 +303,8 @@ class PINQI(torch.nn.Module):
         return (m0, *quantitative)
 
     def _signal_from_parameters(self, parameters: ParameterTuple) -> torch.Tensor:
-        """Synthesize feedback by bilinear sampling of the 2D fingerprint table."""
-        if len(self.parameter_ranges) != 2:
-            return self.signalmodel(*parameters)[0].swapaxes(0, 1)
-        m0, t1, t2 = parameters
-        (t1_min, t1_max, n_t1), (t2_min, t2_max, n_t2) = self.parameter_ranges
-        # grid_sample coordinates run along the last table axis first (T2, then T1).
-        grid = torch.stack(
-            (2 * (t2 - t2_min) / (t2_max - t2_min) - 1, 2 * (t1 - t1_min) / (t1_max - t1_min) - 1),
-            dim=-1,
-        ).reshape(1, -1, 1, 2)
-        dictionary = self.nonlinear_solver
-        table = (dictionary.y * dictionary.norm_y).to(m0).reshape(-1, n_t1, n_t2)
-        channels = einops.rearrange(torch.view_as_real(table), 'coeff t1 t2 ri -> 1 (coeff ri) t1 t2')
-        sampled = torch.nn.functional.grid_sample(
-            channels, grid.to(channels), mode='bilinear', padding_mode='border', align_corners=True
-        )
-        sampled = einops.rearrange(sampled, '1 (coeff ri) voxels 1 -> coeff voxels ri', ri=2)
-        fingerprint = torch.view_as_complex(sampled.contiguous()).reshape(-1, *m0.shape)
-        return (fingerprint * m0).swapaxes(0, 1)
+        """Synthesize feedback from the subspace lookup signal model."""
+        return self.signalmodel(*parameters)[0].swapaxes(0, 1)
 
     def get_image_reg(self, image: torch.Tensor, iteration: int) -> torch.Tensor:
         """Predict image-space prior from the current image estimate."""
@@ -414,11 +397,6 @@ class PINQI(torch.nn.Module):
                 or not final_parameters_only
                 or iteration == len(self.lambdas_raw) - 1
             ):
-                if len(lambda_parameters) != self.config.n_parameter_priors:
-                    raise RuntimeError('Number of parameter prior weights must match the parameter prior tuple.')
-                parameter_reg = (
-                    self.parameter_prior(images[-1], previous, iteration) if self.use_parameter_net else None
-                )
                 if self.weight_scaling:
                     lambda_parameters = tuple(
                         lambda_parameter * scale.to(lambda_parameter)
@@ -433,8 +411,7 @@ class PINQI(torch.nn.Module):
                     parameter = self.project_parameters(parameter)
                     signal = signal.swapaxes(0, 1)
                 elif self.use_dictionary_match:
-                    if parameter_reg is None:
-                        raise RuntimeError('Parameter prior is required when use_parameter_net=True.')
+                    parameter_reg = self.parameter_prior(images[-1], previous, iteration)
                     parameter, signal = self.nonlinear_solver(
                         images[-1].swapaxes(0, 1),
                         prior=parameter_reg,
@@ -444,8 +421,7 @@ class PINQI(torch.nn.Module):
                     parameter = self.project_parameters(parameter)
                     signal = signal.swapaxes(0, 1)
                 else:
-                    if parameter_reg is None:
-                        raise RuntimeError('Direct parameter prediction requires use_parameter_net=True.')
+                    parameter_reg = self.parameter_prior(images[-1], previous, iteration)
                     parameter = self.project_parameters(parameter_reg)
                     if self.use_signal_feedback and iteration + 1 < len(self.lambdas_raw):
                         signal = self._signal_from_parameters(parameter)
