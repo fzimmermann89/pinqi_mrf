@@ -12,6 +12,7 @@ import torch
 from supermrf import SuperMRFModule
 
 from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.metrics import evaluate_map, parameter_mask
 
 
 def evaluate(
@@ -64,7 +65,7 @@ def evaluate(
             if device.type == 'cuda':
                 torch.cuda.synchronize()
             seconds.append(time.perf_counter() - start)
-            mask = model._parameter_mask(
+            mask = parameter_mask(
                 batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0']
             )
             group = maps.create_group(f'z{index:03d}')
@@ -75,11 +76,7 @@ def evaluate(
                 ('t2', batch['reference_t2'], t2, (0.0, 0.2)),
             ):
                 group.create_dataset(name, data=prediction[0].cpu().numpy())
-                prediction = prediction[:, None, None]
-                scores = model._evaluate_relaxation_time_validation(
-                    reference[:, None, None], prediction, prediction, mask, display_range
-                )
-                values = scores.export_scores()
+                values = evaluate_map(prediction, reference, mask, display_range).export_scores()
                 rows.append({'case': case, 'slice': index, 'parameter': name, 'method': 'supermrf', **values})
     with (output / 'metrics.csv').open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))

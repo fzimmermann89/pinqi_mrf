@@ -95,7 +95,7 @@ def main() -> None:
     module = module.to(arguments.device)
     arguments.output.mkdir(parents=True, exist_ok=True)
     for case in arguments.case_ids:
-        frames_path = arguments.frame_folder / f'{case}-t352-c{module.hparams.n_coils}.h5'
+        frames_path = arguments.frame_folder / f'{case}-t352-c{module.acquisition_config.n_coils}.h5'
         prepare_case(module, frames_path, arguments.output / f'{case}.h5')
 
 

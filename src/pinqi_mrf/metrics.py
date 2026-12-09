@@ -104,13 +104,14 @@ def evaluate_map(
     )(prediction_masked_vol)
 
     difference = torch.where(mask, prediction_map - target_map, 0.0).flatten(1)
-    counts = mask.flatten(1).sum(1).clamp_min(1)
+    counts = mask.flatten(1).sum(1)
+    scored = counts > 0
     reference_norm = torch.where(mask, target_map, 0.0).flatten(1).norm(dim=1).clamp_min(1e-8)
     return MapMetrics(
-        mae=(difference.abs().sum(1) / counts).mean(),
-        nrmse=(difference.norm(dim=1) / reference_norm).mean(),
+        mae=(difference.abs().sum(1)[scored] / counts[scored]).mean(),
+        nrmse=(difference.norm(dim=1)[scored] / reference_norm[scored]).mean(),
         rmse=torch.sqrt(torch.nn.functional.mse_loss(prediction_map[mask], target_map[mask])),
-        ssim=ssim.mean(),
-        ssim_plotrange=ssim_plotrange.mean(),
-        hfen=hfen(prediction_map, target_map, mask),
+        ssim=ssim[scored].mean(),
+        ssim_plotrange=ssim_plotrange[scored].mean(),
+        hfen=hfen(prediction_map[scored], target_map[scored], mask[scored]),
     )

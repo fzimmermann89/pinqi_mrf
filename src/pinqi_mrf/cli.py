@@ -6,6 +6,14 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
+os.environ.setdefault('HDF5_USE_FILE_LOCKING', 'FALSE')
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('MKL_NUM_THREADS', '1')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
+os.environ.setdefault('MPLBACKEND', 'Agg')
+os.environ.setdefault('NCCL_P2P_DISABLE', '1')
+
 import lightning.pytorch as pl
 import matplotlib
 import torch
@@ -209,20 +217,18 @@ class PinqiTrainer(pl.Trainer):
         )
 
 
-def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:
-    """Run the CLI."""
-    os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
-    os.environ['OMP_NUM_THREADS'] = '1'
-    os.environ['MKL_NUM_THREADS'] = '1'
-    os.environ['OPENBLAS_NUM_THREADS'] = '1'
-    os.environ['PYTORCH_ALLOC_CONF'] = 'expandable_segments:True'
-    os.environ['MPLBACKEND'] = 'Agg'
-    os.environ['NCCL_P2P_DISABLE'] = '1'
+def configure_runtime() -> None:
+    """Configure matplotlib and PyTorch runtime defaults for training entrypoints."""
     matplotlib.use('Agg')
     torch.set_num_threads(4)
     torch.set_float32_matmul_precision('high')
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+
+
+def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:
+    """Run the CLI."""
+    configure_runtime()
     cli_type(
         PretrainModule,
         PretrainDataModule,

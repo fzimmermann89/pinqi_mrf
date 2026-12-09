@@ -83,5 +83,5 @@ export HDF5_USE_FILE_LOCKING=FALSE MPLBACKEND=Agg
 srun --unbuffered "$python" -u -m "${PINQI_ENTRYPOINT:-pinqi_mrf.cli}" supervised \
     -c "$experiment/x3-320.yaml" -c "$experiment/folds/$fold.yaml" \
     --data.folder "$data/radial" --data.frame_folder "$data/frames" \
-    --model.reference_dictionary "$DELICS_DICTIONARY" \
+    --model.acquisition.reference_dictionary "$DELICS_DICTIONARY" \
     --run_name "$run_name" --checkpoint_name "$run_name" "$@"

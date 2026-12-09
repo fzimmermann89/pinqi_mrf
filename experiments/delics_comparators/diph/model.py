@@ -114,9 +114,7 @@ class DiphModule(BaseModule):
         attention_resolutions: Sequence[int] = (32, 16, 8),
         num_heads: int = 4,
         diffusion_steps: int = 1000,
-        lr: float = 1e-4,
         lr_anneal_steps: int = 150_000,
-        ema_decay: float = 0.9999,
         sampling_steps: int = 30,
         lmbda: float = 1e-4,
         tau: float = 0.01,
@@ -142,12 +140,8 @@ class DiphModule(BaseModule):
             Attention heads.
         diffusion_steps
             Number of training diffusion steps with linear betas from 1e-4 to 0.02.
-        lr
-            Initial learning rate.
         lr_anneal_steps
             Step at which the linearly decayed learning rate would reach zero.
-        ema_decay
-            Decay of the weight average used for sampling, updated after every step.
         sampling_steps
             Number K of evenly respaced reverse steps.
         lmbda
@@ -167,7 +161,7 @@ class DiphModule(BaseModule):
         """
         if lmbda <= 0 or tau <= 0 or not 0 <= xi <= 1:
             raise ValueError('lmbda and tau must be positive and xi must lie in [0, 1].')
-        super().__init__(lr=lr, ema_decay=ema_decay, **kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)  # type: ignore[arg-type]
         self.save_hyperparameters(
             {
                 'num_channels': num_channels,

@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ConfigModel(BaseModel):
@@ -47,14 +47,18 @@ class AcquisitionConfig(ConfigModel):
     parameter_ranges: tuple[tuple[float, float, int], ...] = ((-0.995, 0.995, 240), (-0.995, 0.995, 200))
     """Normalized log-time lookup grid ``(min, max, n_steps)`` per relaxation parameter."""
 
-    trajectory: Literal['radial'] = 'radial'
-    """K-space trajectory type."""
-
     use_density_compensation: bool = False
     """Apply radial density compensation in the normal equations."""
 
     weight_scaling: bool = True
     """Normalize linear-system operators by their estimated spectral norm."""
+
+    @model_validator(mode='after')
+    def _validate_coils(self) -> 'AcquisitionConfig':
+        """Require compressed coil count not to exceed total coil count."""
+        if self.effective_coils > self.n_coils:
+            raise ValueError('n_compressed_coils must not exceed n_coils.')
+        return self
 
     @property
     def effective_coils(self) -> int:

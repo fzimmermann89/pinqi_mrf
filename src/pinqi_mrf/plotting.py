@@ -28,28 +28,33 @@ def head_mask(m0: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(ndimage.binary_dilation(mask, iterations=1)).reshape(m0.shape)
 
 
-def plot_relaxation_time(
+def plot_map(
     target: torch.Tensor,
     baseline: torch.Tensor,
     pred: torch.Tensor,
     mask: torch.Tensor,
     axes: Sequence[plt.Axes] | np.ndarray,
     label: str,
-    vmax: float | None = None,
+    *,
     vmin: float = 0.0,
+    vmax: float | None = None,
     cmap: str | Colormap = 'viridis',
+    diff_label: str = r'$\Delta$',
 ) -> None:
-    """Plot target, baseline, prediction, and error for one relaxation-time map."""
-    target = target.squeeze().detach().cpu().clone()
-    baseline = baseline.squeeze().detach().cpu().clone()
-    pred = pred.squeeze().detach().cpu().clone()
+    """Plot reference, baseline, prediction, and error for one 2D map."""
+    target = target.squeeze().detach().cpu()
+    baseline = baseline.squeeze().detach().cpu()
+    pred = pred.squeeze().detach().cpu()
+    if target.is_complex():
+        target, baseline, pred = target.abs(), baseline.abs(), pred.abs()
+    else:
+        target, baseline, pred = target.clone(), baseline.clone(), pred.clone()
     mask = mask.squeeze().detach().bool().cpu()
-    target[~mask] = torch.nan
-    baseline[~mask] = torch.nan
-    pred[~mask] = torch.nan
-    difference = pred - target
     if vmax is None:
-        vmax = float(np.nanpercentile(target.numpy(), 99))
+        vmax = float(np.nanpercentile(target[mask].numpy(), 99)) if mask.any() else 1.0
+    difference = pred - target
+    for arr in (target, baseline, pred, difference):
+        arr[~mask] = torch.nan
 
     for ax, image, title in zip(axes[:3], (target, baseline, pred), ('Reference', 'Baseline', 'PINQI'), strict=True):
         im = ax.imshow(image, vmin=vmin, vmax=vmax, cmap=cmap)
@@ -61,60 +66,27 @@ def plot_relaxation_time(
     im3 = axes[3].imshow(difference, cmap='RdBu_r', vmin=-diff_vmax, vmax=diff_vmax)
     axes[3].set_title('PINQI - reference')
     axes[3].axis('off')
-    plt.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04, label=r'$\Delta$ [s]')
+    plt.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04, label=diff_label)
 
 
-def plot_m0(
-    target: torch.Tensor,
-    baseline: torch.Tensor,
-    pred: torch.Tensor,
-    mask: torch.Tensor,
-    axes: Sequence[plt.Axes] | np.ndarray,
-) -> None:
-    """Plot M0 magnitude target, baseline, prediction, and error."""
-    target_plot = target.squeeze().detach().cpu().abs()
-    baseline_plot = baseline.squeeze().detach().cpu().abs()
-    pred_plot = pred.squeeze().detach().cpu().abs()
-    mask = mask.squeeze().detach().bool().cpu()
-    difference = pred_plot - target_plot
-    vmax = float(np.nanpercentile(target_plot[mask].numpy(), 99)) if mask.any() else 1.0
-    diff_vmax = 0.1 * vmax
-
-    target_plot[~mask] = torch.nan
-    baseline_plot[~mask] = torch.nan
-    pred_plot[~mask] = torch.nan
-    difference[~mask] = torch.nan
-
-    for ax, image, title in zip(
-        axes[:3], (target_plot, baseline_plot, pred_plot), ('Reference', 'Baseline', 'PINQI'), strict=True
-    ):
-        im = ax.imshow(image, vmin=0.0, vmax=vmax, cmap='gray')
-        ax.set_title(title)
-        ax.axis('off')
-        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=r'$|M_0|$')
-
-    im3 = axes[3].imshow(difference, cmap='RdBu_r', vmin=-diff_vmax, vmax=diff_vmax)
-    axes[3].set_title('PINQI - reference')
-    axes[3].axis('off')
-    plt.colorbar(im3, ax=axes[3], fraction=0.046, pad=0.04, label=r'$\Delta$')
-
-
-def make_relaxation_time_figure(
+def make_comparison_figure(
     target: torch.Tensor,
     baseline: torch.Tensor,
     prediction: torch.Tensor,
     mask: torch.Tensor,
+    *,
     label: str,
-    value_range: tuple[float, float],
-    colormap: Colormap,
     epoch: int,
+    value_range: tuple[float, float | None] = (0.0, None),
+    colormap: str | Colormap = 'viridis',
+    diff_label: str = r'$\Delta$',
 ) -> Figure:
-    """Create a multi-sample relaxation-time comparison figure."""
+    """Create a multi-sample reference/baseline/PINQI/error comparison figure."""
     samples = len(mask)
     vmin, vmax = value_range
     fig, axes = plt.subplots(4, samples, figsize=(4 * samples, 16), squeeze=False)
     for sample in range(samples):
-        plot_relaxation_time(
+        plot_map(
             target[sample],
             baseline[sample],
             prediction[sample],
@@ -124,22 +96,7 @@ def make_relaxation_time_figure(
             vmin=vmin,
             vmax=vmax,
             cmap=colormap,
+            diff_label=diff_label,
         )
     fig.suptitle(f'{label} Epoch {epoch}')
-    return fig
-
-
-def make_m0_figure(
-    target: torch.Tensor,
-    baseline: torch.Tensor,
-    prediction: torch.Tensor,
-    mask: torch.Tensor,
-    epoch: int,
-) -> Figure:
-    """Create a multi-sample M0 magnitude comparison figure."""
-    samples = len(mask)
-    fig, axes = plt.subplots(4, samples, figsize=(4 * samples, 16), squeeze=False)
-    for sample in range(samples):
-        plot_m0(target[sample], baseline[sample], prediction[sample], mask[sample], axes[:, sample])
-    fig.suptitle(f'|M0| Epoch {epoch}')
     return fig

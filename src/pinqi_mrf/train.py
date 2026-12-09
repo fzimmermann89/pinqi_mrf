@@ -4,7 +4,7 @@ import copy
 import gc
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from typing import Any, ClassVar, TypeVar, cast
+from typing import Any, ClassVar, cast
 
 import cmap
 import einops
@@ -20,27 +20,13 @@ from mr2.operators.NonUniformFastFourierOp import SubspaceNonUniformFastFourierO
 
 from pinqi_mrf.acquisition import AcquisitionData, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
-from pinqi_mrf.config import (
-    AcquisitionConfig,
-    ConfigModel,
-    CSMConfig,
-    EMAConfig,
-    LossConfig,
-    OptimizerConfig,
-    PINQIModelConfig,
-)
+from pinqi_mrf.config import AcquisitionConfig, CSMConfig, EMAConfig, LossConfig, OptimizerConfig, PINQIModelConfig
 from pinqi_mrf.data import BatchType, DelicsRadialReferenceBatch, ValidationLoaderType
 from pinqi_mrf.losses import ssim_loss
 from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
-from pinqi_mrf.plotting import (
-    T1_DISPLAY_RANGE,
-    T2_DISPLAY_RANGE,
-    head_mask,
-    make_m0_figure,
-    make_relaxation_time_figure,
-)
+from pinqi_mrf.plotting import T1_DISPLAY_RANGE, T2_DISPLAY_RANGE, head_mask, make_comparison_figure
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
 from pinqi_mrf.white_kspace_subspace_rhs_sampler import WhiteKspaceSubspaceRhsNoiseSampler
 
@@ -87,17 +73,6 @@ class ValidationFigureData:
     mask: torch.Tensor
 
 
-ConfigT = TypeVar('ConfigT', bound=ConfigModel)
-
-
-def _resolve_config(config_type: type[ConfigT], value: ConfigT | Mapping[str, Any] | None) -> ConfigT:
-    if value is None:
-        return config_type()
-    if isinstance(value, config_type):
-        return value
-    return config_type.model_validate(value)
-
-
 DEFAULT_ACQUISITION = AcquisitionConfig()
 DEFAULT_PINQI = PINQIModelConfig()
 DEFAULT_CSM = CSMConfig()
@@ -126,12 +101,12 @@ class BaseModule(pl.LightningModule):
     ) -> None:
         """Initialize the shared reconstruction state."""
         super().__init__()
-        self.acquisition_config = _resolve_config(AcquisitionConfig, acquisition)
-        self.pinqi_config = _resolve_config(PINQIModelConfig, pinqi)
-        self.csm_config = _resolve_config(CSMConfig, csm)
-        self.ema_config = _resolve_config(EMAConfig, ema)
-        self.optimizer_config = _resolve_config(OptimizerConfig, optimizer)
-        self.loss_config = _resolve_config(LossConfig, loss)
+        self.acquisition_config = AcquisitionConfig.model_validate(acquisition)
+        self.pinqi_config = PINQIModelConfig.model_validate(pinqi)
+        self.csm_config = CSMConfig.model_validate(csm)
+        self.ema_config = EMAConfig.model_validate(ema)
+        self.optimizer_config = OptimizerConfig.model_validate(optimizer)
+        self.loss_config = LossConfig.model_validate(loss)
         self.save_hyperparameters(
             {
                 'acquisition': self.acquisition_config.model_dump(mode='json'),
@@ -152,8 +127,6 @@ class BaseModule(pl.LightningModule):
             parameter_ranges=self.acquisition_config.parameter_ranges,
             n_timepoints=self.acquisition_config.n_timepoints,
         )
-        if self.n_compressed_coils > self.acquisition_config.n_coils:
-            raise ValueError('n_compressed_coils must not exceed n_coils.')
         self.matrix_size = mr2.data.SpatialDimension(
             1, self.acquisition_config.image_size, self.acquisition_config.image_size
         )
@@ -164,28 +137,9 @@ class BaseModule(pl.LightningModule):
         self.pinqi = self.reconstruction_type(
             signalmodel=self.signalmodel,
             n_subspace_coefficients=self.acquisition_config.n_subspace_coefficients,
-            n_iterations=self.pinqi_config.n_iterations,
-            n_features_parameter_net=self.pinqi_config.n_features_parameter_net,
-            n_features_image_net=self.pinqi_config.n_features_image_net,
-            csm_refinement_iterations=self.pinqi_config.csm_refinement_iterations,
-            csm_refinement_shape=self.pinqi_config.csm_refinement_shape,
-            csm_refinement_weight=self.pinqi_config.csm_refinement_weight,
-            csm_refinement_cg_iterations=self.pinqi_config.csm_refinement_cg_iterations,
-            phase_normalize_inputs=self.pinqi_config.phase_normalize_inputs,
-            phase_normalization_shape=self.pinqi_config.phase_normalization_shape,
-            initial_cg_iterations=self.pinqi_config.initial_cg_iterations,
-            initial_cg_regularization=self.pinqi_config.initial_cg_regularization,
-            image_cg_iterations=self.pinqi_config.image_cg_iterations,
-            image_cg_tolerance=self.pinqi_config.image_cg_tolerance,
             parameter_ranges=self.acquisition_config.parameter_ranges,
-            nonlinear_solver_batch_size=self.pinqi_config.nonlinear_solver_batch_size,
             weight_scaling=self.acquisition_config.weight_scaling,
-            normalize_inputs=self.pinqi_config.normalize_inputs,
-            use_image_net=self.pinqi_config.use_image_net,
-            use_parameter_net=self.pinqi_config.use_parameter_net,
-            use_dictionary_match=self.pinqi_config.use_dictionary_match,
-            use_signal_feedback=self.pinqi_config.use_signal_feedback,
-            share_parameter_net=self.pinqi_config.share_parameter_net,
+            **self.pinqi_config.model_dump(),
         )
         self.pinqi_ema = copy.deepcopy(self.pinqi)
         self.pinqi_ema.requires_grad_(False)
@@ -209,20 +163,12 @@ class BaseModule(pl.LightningModule):
                     del state_dict[key]
 
     def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Discard runtime acquisition caches and backfill EMA weights if missing."""
+        """Discard runtime acquisition caches from loaded checkpoints."""
         state_dict = checkpoint.get('state_dict')
         if isinstance(state_dict, dict):
             for key in tuple(state_dict):
                 if key.startswith(('subspace_gram.', 'noise_sampler.', 'current_subspace_gram_in.')):
                     del state_dict[key]
-            if not any(key.startswith('pinqi_ema.') for key in state_dict):
-                state_dict.update(
-                    {
-                        key.replace('pinqi.', 'pinqi_ema.', 1): value
-                        for key, value in state_dict.items()
-                        if key.startswith('pinqi.')
-                    }
-                )
 
     @property
     def n_compressed_coils(self) -> int:
@@ -608,21 +554,23 @@ class BaseModule(pl.LightningModule):
                     for field in fields(ValidationFigureData)
                 }
             )
-            fig = make_m0_figure(
-                outputs.target_m0,
-                outputs.baseline_m0,
-                outputs.prediction_m0,
-                outputs.mask,
-                epoch=self.current_epoch,
-            )
-            logger.experiment.log({f'{loader_id}/images/m0_abs': wandb.Image(fig)})
-            plt.close(fig)
-            for name, label, value_range, colormap_name, target, baseline, prediction in (
+            for name, label, value_range, colormap, diff_label, target, baseline, prediction in (
+                (
+                    'm0_abs',
+                    r'$|M_0|$',
+                    (0.0, None),
+                    'gray',
+                    r'$\Delta$',
+                    outputs.target_m0,
+                    outputs.baseline_m0,
+                    outputs.prediction_m0,
+                ),
                 (
                     't1',
                     '$T_1$ [s]',
                     T1_DISPLAY_RANGE,
-                    'lipari',
+                    cmap.Colormap('lipari').to_mpl(),
+                    r'$\Delta$ [s]',
                     outputs.target_t1,
                     outputs.baseline_t1,
                     outputs.prediction_t1,
@@ -631,21 +579,23 @@ class BaseModule(pl.LightningModule):
                     't2',
                     '$T_2$ [s]',
                     T2_DISPLAY_RANGE,
-                    'navia',
+                    cmap.Colormap('navia').to_mpl(),
+                    r'$\Delta$ [s]',
                     outputs.target_t2,
                     outputs.baseline_t2,
                     outputs.prediction_t2,
                 ),
             ):
-                fig = make_relaxation_time_figure(
+                fig = make_comparison_figure(
                     target,
                     baseline,
                     prediction,
                     outputs.mask,
                     label=label,
-                    value_range=value_range,
-                    colormap=cmap.Colormap(colormap_name).to_mpl(),
                     epoch=self.current_epoch,
+                    value_range=value_range,
+                    colormap=colormap,
+                    diff_label=diff_label,
                 )
                 logger.experiment.log({f'{loader_id}/images/{name}': wandb.Image(fig)})
                 plt.close(fig)
@@ -734,28 +684,30 @@ class BaseModule(pl.LightningModule):
             if include_baseline:
                 groups.append(('_baseline', scores.baseline_metrics))
             for suffix, m in groups:
+                metrics = {
+                    f'{prefix}/mae_{name}{suffix}': m.mae,
+                    f'{prefix}/nrmse_{name}{suffix}': m.nrmse,
+                    f'{prefix}/rmse_{name}{suffix}': m.rmse,
+                    f'{prefix}/hfen_{name}{suffix}': m.hfen,
+                    f'{prefix}/ssim_{name}{suffix}_plotrange': m.ssim_plotrange,
+                }
+                if suffix or prefix != 'val_0':
+                    metrics[f'{prefix}/ssim_{name}{suffix}'] = m.ssim
+                else:
+                    self.log(
+                        f'{prefix}/ssim_{name}',
+                        m.ssim,
+                        on_epoch=True,
+                        sync_dist=True,
+                        batch_size=batch_size,
+                        prog_bar=True,
+                        add_dataloader_idx=False,
+                    )
                 self.log_dict(
-                    {
-                        f'{prefix}/mae_{name}{suffix}': m.mae,
-                        f'{prefix}/nrmse_{name}{suffix}': m.nrmse,
-                        f'{prefix}/rmse_{name}{suffix}': m.rmse,
-                        f'{prefix}/hfen_{name}{suffix}': m.hfen,
-                        f'{prefix}/ssim_{name}{suffix}': m.ssim,
-                        f'{prefix}/ssim_{name}{suffix}_plotrange': m.ssim_plotrange,
-                    },
+                    metrics,
                     on_epoch=True,
                     sync_dist=True,
                     batch_size=batch_size,
-                    add_dataloader_idx=False,
-                )
-            if prefix == 'val_0':
-                self.log(
-                    f'{prefix}/ssim_{name}',
-                    scores.metrics.ssim,
-                    on_epoch=True,
-                    sync_dist=True,
-                    batch_size=batch_size,
-                    prog_bar=True,
                     add_dataloader_idx=False,
                 )
 
@@ -862,11 +814,7 @@ class BaseModule(pl.LightningModule):
 
     def validation_loader_type(self, dataloader_idx: int) -> ValidationLoaderType:
         """Return the validation loader type for the active datamodule."""
-        datamodule = getattr(self.trainer, 'datamodule', None)
-        if datamodule is None or not hasattr(datamodule, 'validation_loader_types'):
-            raise RuntimeError('Validation requires a datamodule with validation_loader_types.')
-        loader_types = tuple(datamodule.validation_loader_types)
-        return loader_types[dataloader_idx]
+        return tuple(cast(Any, self.trainer).datamodule.validation_loader_types)[dataloader_idx]
 
     def validation_step(
         self,
@@ -875,13 +823,10 @@ class BaseModule(pl.LightningModule):
         dataloader_idx: int = 0,
     ) -> None:
         """Run one explicit validation step for the configured validation loaders."""
-        match self.validation_loader_type(dataloader_idx):
-            case ValidationLoaderType.SYNTHETIC:
-                self._synthetic_validation_step(cast(BatchType, batch), batch_idx, dataloader_idx)
-            case ValidationLoaderType.KSPACE:
-                self._kspace_validation_step(cast(DelicsRadialReferenceBatch, batch), batch_idx, dataloader_idx)
-            case _:
-                raise ValueError(f'Unknown validation loader type at index {dataloader_idx}.')
+        if self.validation_loader_type(dataloader_idx) == ValidationLoaderType.SYNTHETIC:
+            self._synthetic_validation_step(cast(BatchType, batch), batch_idx, dataloader_idx)
+        else:
+            self._kspace_validation_step(cast(DelicsRadialReferenceBatch, batch), batch_idx, dataloader_idx)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Configure optimizer and learning-rate scheduler."""

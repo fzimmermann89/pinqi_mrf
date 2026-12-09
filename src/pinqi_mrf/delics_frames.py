@@ -88,13 +88,11 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         reference: DelicsRadialDataset[Literal[True]],
         folder: Path,
         *,
-        image_size: int = 256,
         n_timepoints: int = 352,
         n_coils: int = 8,
         noise: tuple[float, float] = (0.002, 0.006),
     ) -> None:
         """Initialize the prepared DELICS frame dataset."""
-        _ = image_size
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder
