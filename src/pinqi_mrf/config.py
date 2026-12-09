@@ -88,10 +88,10 @@ class EMAConfig(ConfigModel):
     eval: bool = True
     """Use EMA weights during validation and inference."""
 
-    decay: float = Field(default=0.97, ge=0.0, le=1.0)
+    decay: float = Field(default=0.997, ge=0.0, le=1.0)
     """Exponential moving average decay factor."""
 
-    update_interval: int = Field(default=4, ge=1)
+    update_interval: int = Field(default=1, ge=1)
     """Number of optimizer steps between EMA updates."""
 
 

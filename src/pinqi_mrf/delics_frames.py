@@ -1,5 +1,7 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
+import atexit
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
@@ -99,6 +101,35 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         self.n_timepoints = n_timepoints
         self.n_coils = n_coils
         self.noise = noise
+        self._handles: dict[Path, h5py.File] = {}
+        self._handles_pid: int | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop open HDF5 handles before pickling across worker processes."""
+        state = self.__dict__.copy()
+        state['_handles'] = {}
+        state['_handles_pid'] = None
+        return state
+
+    def close(self) -> None:
+        """Close any cached HDF5 file handles in this process."""
+        for handle in self._handles.values():
+            if handle.id.valid:
+                handle.close()
+        self._handles.clear()
+
+    def _get_handle(self, path: Path) -> h5py.File:
+        """Return a per-process cached read-only HDF5 handle for ``path``."""
+        pid = os.getpid()
+        if self._handles_pid != pid:
+            self._handles = {}
+            self._handles_pid = pid
+            atexit.register(self.close)
+        handle = self._handles.get(path)
+        if handle is None or not handle.id.valid:
+            handle = h5py.File(path, 'r', locking=False)
+            self._handles[path] = handle
+        return handle
 
     def cache_path(self, case: str) -> Path:
         """Return the existing 352-frame cache path for this coil count."""
@@ -112,14 +143,14 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         """Read frames on CPU and draw fresh noise strength and a degree-four bias field."""
         file_index, slice_index = self.samples[index]
         _path, case = self.files[file_index]
-        with h5py.File(self.cache_path(case), 'r') as handle:
-            cache = handle[f'z{slice_index:03d}']
-            packed = cache['frames'][: self.n_timepoints]
-            frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
-            m0 = torch.from_numpy(cache['m0'][()])
-            t1 = torch.from_numpy(cache['t1'][()])
-            t2 = torch.from_numpy(cache['t2'][()])
-            mask = torch.from_numpy(cache['mask'][()])
+        handle = self._get_handle(self.cache_path(case))
+        cache = handle[f'z{slice_index:03d}']
+        packed = cache['frames'][: self.n_timepoints]
+        frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
+        m0 = torch.from_numpy(cache['m0'][()])
+        t1 = torch.from_numpy(cache['t1'][()])
+        t2 = torch.from_numpy(cache['t2'][()])
+        mask = torch.from_numpy(cache['mask'][()])
         seed = int(torch.randint(2**31, ()))
         coefficients = mr2.phantoms.random_b0_sh_coefficients(max_degree=4, sigma=1.0, seed=seed)
         field = mr2.phantoms.b0map_from_sh_coefficients(

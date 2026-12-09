@@ -254,7 +254,7 @@ class SupervisedDataModule(DataModule):
         val_batch_size: int = 1,
         val_slice_trim: tuple[int, int] = (0, 0),
         val_noise_std: float = 0.004,
-        num_workers: int = 2,
+        num_workers: int = 4,
         size: int = 256,
         n_coils: int = 12,
         noise: tuple[float, float] = (0.0, 0.05),
@@ -433,7 +433,7 @@ class SupervisedDataModule(DataModule):
             drop_last=drop_last,
             multiprocessing_context='spawn' if num_workers else None,
             persistent_workers=num_workers > 0,
-            prefetch_factor=1 if num_workers else None,
+            prefetch_factor=2 if num_workers else None,
             timeout=120 if num_workers else 0,
         )
 

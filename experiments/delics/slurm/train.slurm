@@ -30,37 +30,61 @@ if [[ "$revision" != "${PINQI_REVISION:-$revision}" ]] ||
 fi
 printf 'PINQI source revision: %s\n' "$revision"
 
-job_data=
 runtime=
 cleanup() {
-    if [[ -n "$job_data" ]]; then rm -rf -- "$job_data"; fi
     if [[ -n "$runtime" ]]; then rm -rf -- "$runtime"; fi
 }
 trap cleanup EXIT
 
-# Give each job hard links to its staged files. rsync replaces shared files by rename.
-data="$DELICS_CACHE"
-if mountpoint -q /gpu-scratch; then
-    cache_key=$(printf '%s' "$(realpath "$data")" | sha256sum | cut -c1-16)
-    local_data="/gpu-scratch/$USER/pinqi-mrf/$cache_key"
-    mkdir -p "$local_data/radial" "$local_data/frames"
-    job_data=$(mktemp -d "$local_data/job-$SLURM_JOB_ID.XXXXXX")
-    mkdir "$job_data/radial" "$job_data/frames"
+# Stage fold files onto node-local /gpu-scratch when available, falling back to DELICS_CACHE on error.
+stage_file() {
+    local src="$1" dst="$2"
+    local src_size dst_size tmp
+    src_size=$(stat -Lc%s "$src")
     (
         flock 9
-        for config in "$experiment"/folds/case*.yaml; do
-            case_id=$(basename "$config" .yaml)
-            radial="radial/delics_radial_$case_id.h5"
-            rsync -aL "$data/$radial" "$local_data/radial/"
-            ln "$local_data/$radial" "$job_data/$radial"
-            if [[ "$case_id" != "$fold" ]]; then
-                frames="frames/$case_id-t352-c8.h5"
-                rsync -aL "$data/$frames" "$local_data/frames/"
-                ln "$local_data/$frames" "$job_data/$frames"
+        if [[ -f "$dst" ]]; then
+            dst_size=$(stat -c%s "$dst" 2>/dev/null || echo 0)
+            if [[ "$dst_size" == "$src_size" ]]; then
+                exit 0
             fi
-        done
-    ) 9>"$local_data/.stage.lock"
-    data="$job_data"
+        fi
+        tmp="$dst.tmp.$$"
+        if cp -L "$src" "$tmp"; then
+            mv -f "$tmp" "$dst"
+        else
+            rm -f "$tmp"
+            exit 1
+        fi
+    ) 9>"$dst.lock"
+}
+
+data="$DELICS_CACHE"
+if [[ -d /gpu-scratch && -w /gpu-scratch ]]; then
+    cache_key=$(printf '%s' "$(realpath "$data")" | sha256sum | cut -c1-16)
+    local_data="/gpu-scratch/$USER/delics/$cache_key"
+    mkdir -p "$local_data/radial" "$local_data/frames"
+    staged_ok=1
+    for config in "$experiment"/folds/case*.yaml; do
+        case_id=$(basename "$config" .yaml)
+        radial="radial/delics_radial_$case_id.h5"
+        if ! stage_file "$data/$radial" "$local_data/$radial"; then
+            staged_ok=0
+            break
+        fi
+        if [[ "$case_id" != "$fold" ]]; then
+            frames="frames/$case_id-t352-c8.h5"
+            if ! stage_file "$data/$frames" "$local_data/$frames"; then
+                staged_ok=0
+                break
+            fi
+        fi
+    done
+    if [[ "$staged_ok" == 1 ]]; then
+        data="$local_data"
+    else
+        echo "Warning: /gpu-scratch staging failed; falling back to $DELICS_CACHE" >&2
+    fi
 fi
 
 # Use offline logging by default. HPC users can opt in to their existing proxy setup.

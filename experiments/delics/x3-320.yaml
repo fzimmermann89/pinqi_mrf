@@ -7,7 +7,7 @@ data:
   - 0.01
   frame_timepoints: 320
   n_coils: 8
-  num_workers: 2
+  num_workers: 4
   size: 256
   val_batch_size: 1
   val_slice_trim:
@@ -49,9 +49,9 @@ model:
     n_iterations: 4
     nonlinear_solver_batch_size: 2048
   ema:
-    decay: 0.97
+    decay: 0.997
     eval: true
-    update_interval: 4
+    update_interval: 1
   loss:
     l1_weight: 0.0
     ssim_weight: 0.0
