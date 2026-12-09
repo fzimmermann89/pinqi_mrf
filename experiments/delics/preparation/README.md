@@ -19,18 +19,17 @@ frame caches and radial validation files used for DELICS training.
    precision for training, and as radial k-space with one golden-angle spoke per
    frame for validation.
 
-Steps 1 and 2 need MRpro at revision `4d201903d841de70dddc9d55595c9f4c0cf5ddff`
-(archived on HPC at `~/code/delics/mrpro`) with cuFINUFFT. Step 3 runs in this
-package's environment. The reconstruction of one subject took 20 minutes of CG
+All steps run in this package's environment; install the `delics` extra for
+cuFINUFFT. The reconstruction of one subject took 20 minutes of CG
 and about an hour in total on eight 80 GB A100 GPUs, with a peak of 1.35 TB CPU
 memory. The input folder must contain the release's `training/` and `shared/`
 directories.
 
 ```sh
 prep=experiments/delics/preparation
-"$MRPRO_PYTHON" $prep/make_dictionary.py "$DELICS_RAW/shared/dictionary.mat" "$DELICS_DICTIONARY"
+python $prep/make_dictionary.py "$DELICS_RAW/shared/dictionary.mat" "$DELICS_DICTIONARY"
 for case in case000 case001 case002 case003 case004 case005 case006 case007 case008 case009; do
-    "$MRPRO_PYTHON" $prep/reconstruct.py $case --input "$DELICS_RAW" \
+    python $prep/reconstruct.py $case --input "$DELICS_RAW" \
         --dictionary "$DELICS_DICTIONARY" --output "$DELICS_RECONSTRUCTIONS"
     python $prep/prepare.py $case --reconstructions "$DELICS_RECONSTRUCTIONS" \
         --dictionary "$DELICS_DICTIONARY" --output "$DELICS_CACHE"

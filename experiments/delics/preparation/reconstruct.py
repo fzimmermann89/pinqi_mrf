@@ -18,17 +18,17 @@ from pathlib import Path
 from typing import TypeVar
 
 import h5py
-import mrpro
+import mr2
 import numpy as np
 import torch
-from einops import rearrange
+from einops import einsum, rearrange
 from scipy import ndimage
 from scipy.io import loadmat
 from tqdm import tqdm
 
 # cuFINUFFT's non-uniform-driven spreading (gpu_method 1) and an oversampling of 1.25 halve
 # the NUFFT time; the relative difference to the defaults is about 2e-4.
-nufft_module = importlib.import_module('mrpro.operators.NonUniformFastFourierOp')
+nufft_module = importlib.import_module('mr2.operators.NonUniformFastFourierOp')
 nufft_module.finufft_type1 = partial(nufft_module.finufft_type1, gpu_method=1)
 
 BATCH_SIZE = 5  # frames per NUFFT batch
@@ -45,7 +45,7 @@ GRE_FOV_MM = 440.0
 SLAB_WIDTH = 3  # mm, one voxel per mm
 # Slab centres lie between voxels. The profile sampled at offsets +-0.5 and +-1.5 gives weights
 # 0.5 1 1 0.5, so neighbouring slabs share one voxel and every voxel has the same total weight.
-SLAB_PROFILE = mrpro.utils.slice_profiles.SliceInterpolate(
+SLAB_PROFILE = mr2.utils.slice_profiles.SliceInterpolate(
     torch.tensor([-2.0, -1.0, 1.0, 2.0]), torch.tensor([0.0, 1.0, 1.0, 0.0])
 )
 TOP_MM = 30.0  # centre of the first saved slab, at least this far below the vertex
@@ -55,28 +55,28 @@ Result = TypeVar('Result')
 NormalOperator = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, float]]
 
 
-def load(folder: Path, case: str) -> tuple[mrpro.data.KData, mrpro.data.DcfData]:
+def load(folder: Path, case: str) -> tuple[mr2.data.KData, mr2.data.DcfData]:
     """Load the prewhitened 3D acquisition with one frame per batch entry."""
-    matrix = mrpro.data.SpatialDimension(256, 256, 256)
+    matrix = mr2.data.SpatialDimension(256, 256, 256)
     trajectory = loadmat(folder / 'shared/traj_grp48_inacc1.mat')
     dcf = torch.as_tensor(rearrange(trajectory['DCF'], 'k0 repeat tr -> 1 1 repeat tr k0'))
-    dcf = mrpro.data.DcfData(dcf).rearrange('... coil k2 k1 k0 -> (k1 ...) coil 1 k2 k0')
+    dcf = mr2.data.DcfData(dcf).rearrange('... coil k2 k1 k0 -> (k1 ...) coil 1 k2 k0')
     k = torch.as_tensor(rearrange(trajectory['k_3d'], 'k0 xyz repeat tr -> xyz 1 1 repeat tr k0'))
-    traj = mrpro.data.KTrajectory.from_tensor(k, scaling_matrix=matrix, axes_order='xyz')
+    traj = mr2.data.KTrajectory.from_tensor(k, scaling_matrix=matrix, axes_order='xyz')
     raw = np.load(folder / f'training/{case}/raw_mrf.npy')
     data = rearrange(raw[: k.shape[-1]], 'k0 coil (repeat tr) -> 1 coil repeat tr k0', repeat=k.shape[-3])
-    header = mrpro.data.KHeader(recon_matrix=matrix, encoding_matrix=matrix, recon_fov=matrix, encoding_fov=matrix)
-    kdata = mrpro.data.KData(data=torch.as_tensor(data, dtype=torch.complex64), traj=traj, header=header)
+    header = mr2.data.KHeader(recon_matrix=matrix, encoding_matrix=matrix, recon_fov=matrix, encoding_fov=matrix)
+    kdata = mr2.data.KData(data=torch.as_tensor(data, dtype=torch.complex64), traj=traj, header=header)
     kdata = kdata.rearrange('... coil k2 k1 k0 -> (k1 ...) coil 1 k2 k0')
     noise = torch.as_tensor(np.load(folder / f'training/{case}/noise.npy'), dtype=torch.complex64)
-    return kdata.prewhiten(mrpro.data.KNoise(rearrange(noise, 'coil k0 -> 1 coil 1 1 k0'))), dcf
+    return kdata.prewhiten(mr2.data.KNoise(rearrange(noise, 'coil k0 -> 1 coil 1 1 k0'))), dcf
 
 
 def load_gre(folder: Path, case: str) -> torch.Tensor:
     """Return prewhitened GRE calibration images (coil, z, y, x); z runs from the neck to the vertex."""
     raw = np.load(folder / f'training/{case}/raw_gre.npy')
     raw = torch.as_tensor(rearrange(raw, 'k0 coil (k1 i s) -> coil k0 k1 (s i)', k1=64, i=2), dtype=torch.complex64)
-    (image,) = mrpro.operators.FastFourierOp(dim=(-2, -3))(raw)
+    (image,) = mr2.operators.FastFourierOp(dim=(-2, -3))(raw)
     noise = torch.as_tensor(np.load(folder / f'training/{case}/noise.npy'), dtype=torch.complex64)
     covariance = noise @ noise.mH / noise.shape[-1]
     covariance += 1e-6 * covariance.diagonal().real.mean() * torch.eye(len(covariance))
@@ -123,14 +123,14 @@ def rovir(gre: torch.Tensor, roi: torch.Tensor) -> torch.Tensor:
     return torch.linalg.qr(vectors, mode='reduced')[0].mH
 
 
-def temporal_basis(path: Path) -> mrpro.operators.PCACompressionOp:
+def temporal_basis(path: Path) -> mr2.operators.PCACompressionOp:
     """Return the rank-N_COMPONENTS PCA basis of the 500-frame dictionary."""
     signals = loadmat(path, variable_names=['I_two'])['I_two'].reshape(-1, 500)
     signals = torch.from_numpy(np.ascontiguousarray(signals)).to(device='cuda', dtype=torch.complex64)
-    return mrpro.operators.PCACompressionOp(signals, N_COMPONENTS, centering=False).cpu()
+    return mr2.operators.PCACompressionOp(signals, N_COMPONENTS, centering=False).cpu()
 
 
-def head_penalty(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> torch.Tensor:
+def head_penalty(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> torch.Tensor:
     """Return a smooth weight that is one outside a dilated head mask and zero inside, per slab."""
     penalty = torch.zeros(rhs.shape[-3:])
     for z, data in enumerate(tqdm(rearrange(rhs, 'n batch coil z y x -> z coil y x (n batch)'), leave=False)):
@@ -146,14 +146,33 @@ def head_penalty(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> to
     return penalty
 
 
-def coil_maps(rhs: torch.Tensor, pca: mrpro.operators.PCACompressionOp) -> mrpro.operators.SensitivityOp:
+def inati(image: torch.Tensor, width: int = 31) -> torch.Tensor:
+    """Covariance-based Inati coil maps (2013) for one slab (coil, 1, y, x).
+
+    This is the method the references were built with; mr2's inati is the iterative 2014 variant.
+    """
+    half = width // 2
+    padded = torch.nn.functional.pad(image, (half, half, half, half, 0, 0), mode='replicate')
+    windows = mr2.utils.sliding_window(padded, (1, width, width), dim=(-3, -2, -1)).flatten(-3)
+    covariance = einsum(windows.conj(), windows, '... c1 w, ... c2 w -> ... c1 c2')
+    vector = windows.sum(dim=-1)
+    vector /= vector.norm(dim=-1, keepdim=True) + 1e-8
+    for _ in range(10):  # power iterations for the dominant eigenvector
+        vector = einsum(covariance, vector, '... c1 c2, ... c2 -> ... c1')
+        vector /= vector.norm(dim=-1, keepdim=True) + 1e-8
+    phase = einsum(windows, vector, '... c w, ... c -> ... w').sum(-1)
+    phase /= phase.abs() + 1e-8
+    return einsum(vector.conj(), phase, '... c, ... -> c ...')
+
+
+def coil_maps(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> mr2.operators.SensitivityOp:
     """Estimate Inati coil maps per slab from the first subspace coefficient of the adjoint."""
     csm = torch.empty(1, *rhs.shape[-4:], dtype=torch.complex64)
     for z in tqdm(range(rhs.shape[-3]), leave=False):
         coefficient = pca(rhs[..., z, None, :, :].flatten(0, 1).moveaxis(0, -1))[0][..., 0]
         coefficient /= coefficient.abs().max()
-        csm[0, :, z] = mrpro.algorithms.csm.inati(coefficient, smoothing_width=31).squeeze()
-    return mrpro.operators.SensitivityOp(csm)
+        csm[0, :, z] = inati(coefficient).squeeze()
+    return mr2.operators.SensitivityOp(csm)
 
 
 class Problem:
@@ -164,16 +183,14 @@ class Problem:
     carries along, so one pass over the frame batches applies the whole normal operator.
     """
 
-    def __init__(
-        self, kdata: mrpro.data.KData, dcf: mrpro.data.DcfData, shifts: torch.Tensor, basis: torch.Tensor
-    ) -> None:
+    def __init__(self, kdata: mr2.data.KData, dcf: mr2.data.DcfData, shifts: torch.Tensor, basis: torch.Tensor) -> None:
         """Distribute the operators over the GPUs."""
         self.devices = [torch.device(f'cuda:{i}') for i in range(torch.cuda.device_count())]
         kdata = kdata.rearrange('(n batch) ... -> n batch ...', batch=BATCH_SIZE)
         self.kdata = kdata.data
         self.n_batches = len(kdata.data)
         self.owner = [self.devices[i * len(self.devices) // self.n_batches] for i in range(self.n_batches)]
-        self.fourier = [mrpro.operators.FourierOp.from_kdata(k).to(d) for k, d in zip(kdata, self.owner, strict=True)]
+        self.fourier = [mr2.operators.FourierOp.from_kdata(k).to(d) for k, d in zip(kdata, self.owner, strict=True)]
         for fourier in self.fourier:
             fourier._non_uniform_fast_fourier_op.oversampling = 1.25
         self.dcf = [w.as_operator().to(d) for w, d in zip(dcf.split(0, BATCH_SIZE), self.owner, strict=True)]
@@ -181,8 +198,8 @@ class Problem:
         # The sparse projection matrices cannot be deep-copied, so build one per GPU.
         self.projection = {
             d: (
-                mrpro.operators.RearrangeOp('z time coil 1 y x -> time coil z y x')
-                @ mrpro.operators.SliceProjectionOp(
+                mr2.operators.RearrangeOp('z time coil 1 y x -> time coil z y x')
+                @ mr2.operators.SliceProjectionOp(
                     input_shape=kdata.header.recon_matrix,
                     slice_shift=shifts,
                     slice_profile=SLAB_PROFILE,
@@ -221,7 +238,7 @@ class Problem:
 
         return rhs, sum(self.run(work))
 
-    def normal(self, csm: mrpro.operators.SensitivityOp, tikhonov: torch.Tensor) -> NormalOperator:
+    def normal(self, csm: mr2.operators.SensitivityOp, tikhonov: torch.Tensor) -> NormalOperator:
         """Return x, c -> (A x, B A x, <x, A x>) for the regularized normal operator."""
         csm_on = {d: copy.deepcopy(csm).to(d) for d in self.devices}
         tikhonov_on = {d: tikhonov.to(d) for d in self.devices}
@@ -291,7 +308,7 @@ def main() -> None:
     kdata, dcf = load(args.input, args.case)
     gre = load_gre(args.input, args.case)
     roi, gre_vertex = vertex_roi(gre)
-    (kdata.data,) = mrpro.operators.EinsumOp(rovir(gre, roi), 'out coil, ... coil z y x -> ... out z y x')(kdata.data)
+    (kdata.data,) = mr2.operators.EinsumOp(rovir(gre, roi), 'out coil, ... coil z y x -> ... out z y x')(kdata.data)
 
     # GRE axis 0 is the recon z axis (440 mm over 64 planes, centred). Multiplying by exp(2i pi kz s / N)
     # moves the object by -s voxels, so the recon grid covers the old z in [s - N/2, s + N/2).

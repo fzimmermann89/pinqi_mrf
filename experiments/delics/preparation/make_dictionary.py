@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from mrpro.operators.models.EPG import FispBlock, InversionBlock, Parameters, initial_state
+from mr2.operators.models.EPG import FispBlock, InversionBlock, Parameters, initial_state
 from scipy.io import loadmat, savemat
 
 N_PRECEDING_TRAINS = 2
