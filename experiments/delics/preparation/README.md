@@ -13,7 +13,7 @@ frame caches and radial validation files used for DELICS training.
    all 86 slabs of 3 mm are solved with a soft rank-10 temporal subspace penalty
    and 15 CG iterations. The 40 brain slabs from 30 mm below the vertex are written.
 3. `prepare.py` compresses each slab to eight coils by PCA over all 500 frames,
-   matches the Inati-combined signal to the dictionary and normalizes M0 so that
+   matches the Walsh-combined signal to the dictionary and normalizes M0 so that
    its 95th percentile inside the head mask is one. The frames are scaled by the
    same factor and the first 352 frames are written in two forms: as complex half
    precision for training, and as radial k-space with one golden-angle spoke per

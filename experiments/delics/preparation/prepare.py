@@ -1,7 +1,7 @@
 """Fit DELICS reference maps and write the radial and frame caches for training.
 
 For every slab, the 12 reconstructed coils are compressed to eight by PCA over
-all 500 frames, combined with Inati coil maps and matched to the dictionary.
+all 500 frames, combined with Walsh coil maps and matched to the dictionary.
 M0 is normalized per slab so that its 95th percentile inside the head mask is
 one, and the frames are scaled by the same factor. The first 352 frames are kept:
 the frame cache stores them as complex half precision for training, and the radial
@@ -48,11 +48,10 @@ def head_mask(frames: torch.Tensor) -> np.ndarray:
 
 
 def coil_maps(frames: torch.Tensor) -> torch.Tensor:
-    """Estimate unit-RSS Inati coil maps (coil, 1, y, x) from the energy-weighted mean frame."""
+    """Estimate unit-RSS Walsh coil maps (coil, 1, y, x) from the energy-weighted mean frame."""
     energy = frames.abs().square().sum(dim=(1, 2, 3)).sqrt()
     calibration = (frames * (energy / energy.sum())[:, None, None, None]).sum(dim=0)
-    csm = mr2.algorithms.csm.inati(calibration[None, :, None], smoothing_width=31, extrapolate=True)[0]
-    return csm / csm.abs().square().sum(dim=0, keepdim=True).sqrt().clamp_min(1e-8)
+    return mr2.algorithms.csm.walsh(calibration[:, None], mr2.data.SpatialDimension(1, 31, 31))
 
 
 class Dictionary:

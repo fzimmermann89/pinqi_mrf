@@ -153,7 +153,7 @@ def coil_maps(rhs: torch.Tensor, pca: mr2.operators.PCACompressionOp) -> mr2.ope
     for z in tqdm(range(rhs.shape[-3]), leave=False):
         coefficient = pca(rhs[..., z, None, :, :].flatten(0, 1).moveaxis(0, -1))[0][..., 0]
         coefficient /= coefficient.abs().max()
-        csm[0, :, z] = mr2.algorithms.csm.walsh(coefficient, SMOOTHING).squeeze()
+        csm[0, :, z] = mr2.algorithms.csm.walsh(coefficient, SMOOTHING).squeeze(1)
     return mr2.operators.SensitivityOp(csm)
 
 
