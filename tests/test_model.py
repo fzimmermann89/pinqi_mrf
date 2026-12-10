@@ -354,6 +354,7 @@ def test_pinqi_supports_map_and_image_parameter_priors(monkeypatch: pytest.Monke
         parameter_prior=cast(Literal['image', 'map'], parameter_prior),
         spatial_regularization=True,
         per_mode_regularization=True,
+        cross_mode_attention=parameter_prior == 'map',
         initial_cg_iterations=2,
         image_cg_iterations=2,
         nonlinear_solver_batch_size=16,

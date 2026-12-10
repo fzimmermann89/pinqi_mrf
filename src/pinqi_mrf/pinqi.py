@@ -9,6 +9,7 @@ from typing import Literal, cast
 import einops
 import mr2
 import torch
+from mr2.nn.CondMixin import CondMixin
 
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import SubspaceLookup
@@ -29,6 +30,44 @@ def _zero_last_conv(net: mr2.nn.nets.UNet, *, last_channel_only: bool = False) -
             conv.weight.zero_()
             if conv.bias is not None:
                 conv.bias.zero_()
+
+
+class _CrossModeAttention(CondMixin, torch.nn.Module):
+    """Residual self-attention and FFN across subspace modes at each spatial location."""
+
+    def __init__(self, channels: int, n_modes: int, n_heads: int = 4) -> None:
+        super().__init__()
+        self.n_modes = n_modes
+        self.n_heads = n_heads if channels % n_heads == 0 else math.gcd(channels, n_heads)
+        self.head_dim = channels // self.n_heads
+        self.norm1 = torch.nn.LayerNorm(channels)
+        self.qkv = torch.nn.Linear(channels, 3 * channels)
+        self.proj = torch.nn.Linear(channels, channels)
+        self.norm2 = torch.nn.LayerNorm(channels)
+        self.ffn = torch.nn.Sequential(
+            torch.nn.Linear(channels, 2 * channels),
+            torch.nn.SiLU(),
+            torch.nn.Linear(2 * channels, channels),
+        )
+        torch.nn.init.zeros_(self.proj.weight)
+        torch.nn.init.zeros_(self.proj.bias)
+        last_linear = cast(torch.nn.Linear, self.ffn[-1])
+        torch.nn.init.zeros_(last_linear.weight)
+        torch.nn.init.zeros_(last_linear.bias)
+
+    def forward(self, x: torch.Tensor, *, cond: torch.Tensor | None = None) -> torch.Tensor:
+        """Mix mode features independently at every spatial pixel."""
+        _ = cond
+        br, c, h, w = x.shape
+        r = self.n_modes
+        b = br // r
+        tokens = x.reshape(b, r, c, h, w).permute(0, 3, 4, 1, 2).reshape(b * h * w, r, c)
+        qkv = self.qkv(self.norm1(tokens)).reshape(b * h * w, r, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        attn = torch.nn.functional.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b * h * w, r, c)
+        tokens = tokens + self.proj(attn)
+        tokens = tokens + self.ffn(self.norm2(tokens))
+        return tokens.reshape(b, h, w, r, c).permute(0, 3, 4, 1, 2).reshape(br, c, h, w)
 
 
 @dataclass(frozen=True)
@@ -68,6 +107,7 @@ class PINQI(torch.nn.Module):
         spatial_regularization: bool = True,
         spatial_regularization_bound: float = 5.0,
         per_mode_regularization: bool = False,
+        cross_mode_attention: bool = False,
         csm_refinement_iterations: tuple[int, ...] = (),
         csm_refinement_shape: tuple[int, int] = (64, 64),
         csm_refinement_weight: float = 1e-2,
@@ -124,6 +164,13 @@ class PINQI(torch.nn.Module):
             n_features=n_features_image_net,
             cond_dim=128,
         )
+        if cross_mode_attention:
+            coarse_levels = range(max(0, len(n_features_image_net) - 2), len(n_features_image_net))
+            for level in coarse_levels:
+                self.image_net.skip_blocks[level] = _CrossModeAttention(
+                    int(n_features_image_net[level]),
+                    n_modes=n_subspace_coefficients,
+                )
         if parameter_prior == 'map':
             _zero_last_conv(self.parameter_net)
         if spatial_regularization:

@@ -15,5 +15,6 @@ sbatch experiments/delics/slurm/train.slurm case000 \
 ```
 
 The original pilot split is kept in [tuning-split.yaml](tuning-split.yaml). Toggle voxel-wise
-weights with `--model.pinqi.spatial_regularization false`, or enable per-subspace-mode CG
-weights with `--model.pinqi.per_mode_regularization true`.
+weights with `--model.pinqi.spatial_regularization false`, per-subspace-mode CG weights with
+`--model.pinqi.per_mode_regularization false`, or optional coarse-scale cross-mode attention
+with `--model.pinqi.cross_mode_attention true`.

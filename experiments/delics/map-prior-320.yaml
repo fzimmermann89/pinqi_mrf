@@ -4,9 +4,11 @@ model:
     initial_cg_iterations: 20
     spatial_regularization: true
     spatial_regularization_bound: 5.0
-    per_mode_regularization: false
+    per_mode_regularization: true
+    cross_mode_attention: false
   optimizer:
-    lr_schedule: warmup_constant
+    lr_schedule: onecycle
+    adam_beta1: 0.9
     scalar_lr_multiplier: 3.0
 trainer:
   gradient_clip_val: 0.5

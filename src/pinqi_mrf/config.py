@@ -148,6 +148,9 @@ class PINQIModelConfig(ConfigModel):
     per_mode_regularization: bool = False
     """Learn per-subspace-mode scalar multipliers on image and signal-coupling CG weights."""
 
+    cross_mode_attention: bool = False
+    """Apply cross-mode self-attention at the two coarsest image U-Net skip connections."""
+
     n_iterations: int = Field(default=4, ge=1)
     """Number of unrolled PINQI iterations."""
 
