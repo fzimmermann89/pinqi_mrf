@@ -400,8 +400,11 @@ class PGDNetModule(SupervisedModule):
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm, self.subspace_gram)
         return self.baseline(*PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale))
 
-    def reconstruct_full_kspace(self, kspace: torch.Tensor) -> tuple[ParameterTuple, ParameterTuple]:
+    def reconstruct_full_kspace(
+        self, kspace: torch.Tensor, *, cache_key: tuple[int, int] | None = None
+    ) -> tuple[ParameterTuple, ParameterTuple]:
         """Reconstruct PGD-Net and control parameter maps for the inherited validation."""
+        _ = cache_key
         return self.reconstruct(kspace), self.cg_control(kspace)
 
     def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor | None:  # type: ignore[override]
