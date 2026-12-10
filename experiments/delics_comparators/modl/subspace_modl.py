@@ -17,7 +17,6 @@ import torch
 
 from pinqi_mrf.acquisition import RADIAL_GOLDEN_ANGLE, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
-from pinqi_mrf.data import check_cache_dictionaries
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -186,7 +185,6 @@ class MoDLModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         signal = ReleasedDelics(reference_dictionary) if reference_dictionary else mr2.operators.models.NeuroMRF()
-        self.reference_dictionary_sha256 = signal.dictionary_sha256 if isinstance(signal, ReleasedDelics) else None
         self.parameter_transform = LogRelaxationTransform(bounds=relaxation_bounds)
         self.signalmodel = SubspaceLookup(
             signalmodel=signal,
@@ -244,40 +242,11 @@ class MoDLModule(pl.LightningModule):
         normal = self.operators['encoding'].H @ self.operators['encoding']
         self.encoding_scale = normal.operator_norm(start, dim=None).amax().real
 
-    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Record the dictionary used to build the temporal basis."""
-        checkpoint['reference_dictionary_sha256'] = self.reference_dictionary_sha256
-
-    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Check saved signal-model settings before restoring weights or buffers."""
-        if (
-            'reference_dictionary_sha256' in checkpoint
-            and checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256
-        ):
-            raise ValueError('The MoDL checkpoint uses a different DELICS dictionary.')
-        for name in ('relaxation_bounds', 'parameter_ranges'):
-            if tuple(map(tuple, checkpoint['hyper_parameters'][name])) != tuple(map(tuple, self.hparams[name])):
-                raise ValueError(f'The MoDL checkpoint uses different {name}.')
-        for name, value in self.signalmodel.pca.state_dict().items():
-            saved = checkpoint['state_dict'][f'signalmodel.pca.{name}'].to(value)
-            if saved.shape != value.shape or not torch.allclose(saved, value, atol=1e-5):
-                raise ValueError('The MoDL checkpoint uses a different temporal basis.')
-
     def on_fit_start(self) -> None:
-        """Create the encoding and load single-iteration weights of the same fold."""
-        data = self.trainer.datamodule  # type: ignore[attr-defined]
-        if data.frame_folder is None:
-            raise ValueError('MoDL training requires data.frame_folder.')
-        check_cache_dictionaries(data.delics_train_dataset.files, self.reference_dictionary_sha256)
+        """Create the encoding and load optional initial weights."""
         path = self.hparams.initial_checkpoint
         if path is not None and self.trainer.ckpt_path is None:
             checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-            split = checkpoint['datamodule_hyper_parameters']
-            if set(split['train_case_ids']) != set(data.train_case_ids) or set(split['val_case_ids']) != set(
-                data.delics_val_case_ids
-            ):
-                raise ValueError('initial_checkpoint was trained on a different fold.')
-            self.on_load_checkpoint(checkpoint)
             state = checkpoint['state_dict']
             self.modl.load_state_dict(
                 {name.removeprefix('modl.'): value for name, value in state.items() if name.startswith('modl.')}

@@ -1,7 +1,6 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -10,7 +9,6 @@ import mr2
 import numpy as np
 import torch
 import torch.nn.functional as functional
-from packaging.version import Version
 from scipy import ndimage
 
 from pinqi_mrf.data import DelicsRadialDataset
@@ -94,25 +92,7 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         n_coils: int = 8,
         noise: tuple[float, float] = (0.002, 0.006),
     ) -> None:
-        """Read the frame caches of the training slices selected by the radial dataset.
-
-        Parameters
-        ----------
-        reference
-            Radial dataset supplying the training partition, valid slices and reference maps.
-        folder
-            Directory of prepared subject HDF5 caches.
-        n_timepoints
-            Number of initial RF pulses retained in the simulated acquisition.
-        n_coils
-            Number of virtual coils stored in the prepared cache.
-        noise
-            Uniform range within [0, 1] for complex k-space noise RMS after the cached signal scaling.
-        """
-        if n_timepoints < 1:
-            raise ValueError('The frame prefix must contain at least one time point.')
-        if not 0 <= noise[0] <= noise[1] <= 1:
-            raise ValueError('Frame noise RMS bounds must be ordered and within [0, 1] in scaled signal units.')
+        """Initialize the prepared DELICS frame dataset."""
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder
@@ -132,7 +112,7 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         """Read frames on CPU and draw fresh noise strength and a degree-four bias field."""
         file_index, slice_index = self.samples[index]
         _path, case = self.files[file_index]
-        with h5py.File(self.cache_path(case), 'r') as handle:
+        with h5py.File(self.cache_path(case), 'r', locking=False) as handle:
             cache = handle[f'z{slice_index:03d}']
             packed = cache['frames'][: self.n_timepoints]
             frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
@@ -230,15 +210,6 @@ class DelicsFramePreparation:
 
     def __init__(self, nufft: mr2.operators.NonUniformFastFourierOp, basis: torch.Tensor) -> None:
         """Prepare the fixed trajectory and frame-normal kernels on the training device."""
-        if basis.ndim != 2 or basis.device.type != 'cuda':
-            raise ValueError('Full-frame preparation requires a two-dimensional CUDA subspace basis.')
-        # Older plans retain every setpts input until destruction.
-        try:
-            installed = Version(version('cufinufft'))
-        except PackageNotFoundError as error:
-            raise RuntimeError("Install the DELICS extra with pip install '.[delics]'.") from error
-        if installed < Version('2.5.1'):
-            raise RuntimeError('DELICS frame preparation requires cuFINUFFT 2.5.1 or later.')
         self.nufft = nufft
         self.basis = basis
         # MR2 exposes the frame normal through its Gram operator; reuse its scaled kernel.
@@ -315,10 +286,6 @@ class DelicsFramePreparation:
         """Consume frames and return augmented targets plus the compressed subspace RHS."""
         frames = batch.pop('frames')
         batch_size, n_timepoints, n_coils, height, width = frames.shape
-        if n_timepoints != len(self.basis) or frames.device != self.basis.device:
-            raise ValueError('Frame prefix and device must match the signal-model basis.')
-        if (height * 2, width * 2) != self.kernel.shape[-2:]:
-            raise ValueError('Frame size must match the reconstruction matrix.')
         transforms = [_draw_transform((height, width), frames.device) for _ in range(batch_size)]
         targets = {
             'm0': batch['m0'].clone(),

@@ -30,32 +30,34 @@ data:
   - 3
   val_noise_std: 0.008
 model:
-  reference_dictionary: data/delics/dictionary-two.mat
-  image_size: 256
-  n_coils: 8
-  n_compressed_coils: 8
-  n_readout_samples: 256
-  n_subspace_coefficients: 10
-  n_timepoints: 320
-  relaxation_bounds:
-  - - 0.02
-    - 5.0
-  - - 0.01
-    - 4.0
-  parameter_ranges:
-  - - -1.0
-    - 1.0
-    - 360
-  - - -1.0
-    - 1.0
-    - 220
+  acquisition:
+    reference_dictionary: data/delics/dictionary-two.mat
+    image_size: 256
+    n_coils: 8
+    n_compressed_coils: 8
+    n_readout_samples: 256
+    n_subspace_coefficients: 10
+    n_timepoints: 320
+    relaxation_bounds:
+    - - 0.02
+      - 5.0
+    - - 0.01
+      - 4.0
+    parameter_ranges:
+    - - -1.0
+      - 1.0
+      - 360
+    - - -1.0
+      - 1.0
+      - 220
+  optimizer:
+    lr: 0.0001
+    weight_decay: 0.0001
   # SuperMRF
   n_features: 256
   n_input_coefficients: 3
   signal_loss_weight: 1.0
   consistency_loss_weight: 1.0
-  lr: 0.0001
-  weight_decay: 0.0001
   lr_decay_epoch_fraction: 0.8
   lr_decay_factor: 0.2
 seed_everything: 42

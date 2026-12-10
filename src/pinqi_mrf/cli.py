@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import uuid4
 
-os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
-os.environ['OMP_NUM_THREADS'] = '1'
-os.environ['MKL_NUM_THREADS'] = '1'
-os.environ['OPENBLAS_NUM_THREADS'] = '1'
-os.environ['PYTORCH_ALLOC_CONF'] = 'expandable_segments:True'
-os.environ['MPLBACKEND'] = 'Agg'
-os.environ['NCCL_P2P_DISABLE'] = '1'
+os.environ.setdefault('HDF5_USE_FILE_LOCKING', 'FALSE')
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('MKL_NUM_THREADS', '1')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
+os.environ.setdefault('MPLBACKEND', 'Agg')
+os.environ.setdefault('NCCL_P2P_DISABLE', '1')
 
 import lightning.pytorch as pl
 import matplotlib
@@ -27,12 +27,6 @@ from pinqi_mrf.finetune import FineTuneModule
 from pinqi_mrf.pretrain import PretrainModule
 from pinqi_mrf.supervised import SupervisedDataModule, SupervisedModule
 from pinqi_mrf.train import LogLambdasCallback
-
-matplotlib.use('Agg')
-torch.set_num_threads(4)
-torch.set_float32_matmul_precision('high')
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
 
 
 class CheckpointDirSaveConfigCallback(SaveConfigCallback):
@@ -85,8 +79,8 @@ class PinqiLightningCLI(LightningCLI):
         if subcommand == 'supervised':
             parser.link_arguments('data.brainweb_loss_weight', 'model.brainweb_loss_weight', apply_on='instantiate')
         if subcommand == 'pretrain':
-            parser.link_arguments('data.n_coils', 'model.n_coils', apply_on='instantiate')
-            parser.link_arguments('data.size', 'model.image_size', apply_on='instantiate')
+            parser.link_arguments('data.n_coils', 'model.acquisition.n_coils', apply_on='instantiate')
+            parser.link_arguments('data.size', 'model.acquisition.image_size', apply_on='instantiate')
         return parser
 
     def add_arguments_to_parser(self, parser: LightningArgumentParser) -> None:
@@ -115,12 +109,6 @@ class PinqiLightningCLI(LightningCLI):
         config = getattr(self.config, self.subcommand)
         budget = config.activation_memory_budget
         if budget is not None:
-            if not 0 <= budget <= 1:
-                raise ValueError('activation_memory_budget must be between zero and one.')
-            if not hasattr(torch._functorch.config, 'activation_memory_budget'):
-                raise ValueError(
-                    'This PyTorch build does not support activation_memory_budget. Upgrade PyTorch or unset it.'
-                )
             torch._functorch.config.activation_memory_budget = budget
         run_id = datetime.now(UTC).strftime('%Y%m%d-%H%M%S')
         if self.subcommand == 'supervised':
@@ -229,8 +217,18 @@ class PinqiTrainer(pl.Trainer):
         )
 
 
+def configure_runtime() -> None:
+    """Configure matplotlib and PyTorch runtime defaults for training entrypoints."""
+    matplotlib.use('Agg')
+    torch.set_num_threads(4)
+    torch.set_float32_matmul_precision('high')
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
 def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:
     """Run the CLI."""
+    configure_runtime()
     cli_type(
         PretrainModule,
         PretrainDataModule,

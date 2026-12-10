@@ -24,13 +24,6 @@ class ParameterDenoiserPINQI(PINQI):
         """Build the discrete initializer on the same grid as the regularized fit."""
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self.fit_transform = cast(SubspaceLookup, self.signalmodel).parameter_transform
-        if any(
-            not map_lower <= fit_lower < fit_upper <= map_upper
-            for (fit_lower, fit_upper), (map_lower, map_upper) in zip(
-                self.fit_transform.bounds, self.map_transform.bounds, strict=True
-            )
-        ):
-            raise ValueError(f'The map prior requires relaxation_bounds within {self.map_transform.bounds} seconds.')
         for net in (self.parameter_net, *self.extra_parameter_nets):
             output = cast(torch.nn.Conv2d, cast(mr2.nn.nets.UNet, net).decoder.last_block[-1])
             torch.nn.init.zeros_(output.weight)

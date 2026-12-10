@@ -30,7 +30,30 @@ data:
   - 3
   val_noise_std: 0.008
 model:
-  reference_dictionary: data/delics/dictionary-two.mat
+  acquisition:
+    reference_dictionary: data/delics/dictionary-two.mat
+    image_size: 256
+    n_coils: 8
+    n_compressed_coils: 8
+    n_readout_samples: 256
+    n_subspace_coefficients: 10
+    n_timepoints: 320
+    relaxation_bounds:
+    - - 0.02
+      - 5.0
+    - - 0.01
+      - 4.0
+    parameter_ranges:
+    - - -1.0
+      - 1.0
+      - 360
+    - - -1.0
+      - 1.0
+      - 220
+  pinqi:
+    nonlinear_solver_batch_size: 2048
+  optimizer:
+    lr: 0.001
   decoder_checkpoint: checkpoints/pgdnet-decoder-320.pt
   encoder_checkpoint: null
   n_stages: 5
@@ -49,26 +72,6 @@ model:
   - 0.3
   - 0.6
   data_consistency_weight: 0.001
-  lr: 0.001
-  image_size: 256
-  n_coils: 8
-  n_compressed_coils: 8
-  n_readout_samples: 256
-  n_subspace_coefficients: 10
-  n_timepoints: 320
-  nonlinear_solver_batch_size: 2048
-  relaxation_bounds:
-  - - 0.02
-    - 5.0
-  - - 0.01
-    - 4.0
-  parameter_ranges:
-  - - -1.0
-    - 1.0
-    - 360
-  - - -1.0
-    - 1.0
-    - 220
 seed_everything: 42
 trainer:
   accelerator: gpu

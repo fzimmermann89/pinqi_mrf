@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import time
@@ -15,7 +14,7 @@ import torch
 import yaml
 from hydra_mrf import HydraMapper, low_rank_restoration
 
-from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.pinqi import PINQI
 from pinqi_mrf.supervised import SupervisedModule
 from pinqi_mrf.train import T1_DISPLAY_RANGE, T2_DISPLAY_RANGE
@@ -49,7 +48,7 @@ def main() -> None:
     )
     basis = module.signalmodel.pca.compression_matrix.mH
     basis = basis.reshape(basis.shape[-2:])
-    n_timepoints, size = len(basis), config['model']['image_size']
+    n_timepoints, size = len(basis), module.acquisition_config.image_size
     # Largest eigenvalue of the per-echo Fourier normal operator by power iteration with explicit
     # transforms. With unit-norm sensitivities it bounds the gradient Lipschitz constant of stage 1.
     with torch.no_grad():
@@ -61,9 +60,6 @@ def main() -> None:
             (vector,) = nufft.H(*nufft(vector / vector.norm()))
         lipschitz = float(vector.norm())
     mapper = HydraMapper.load_from_checkpoint(args.mapper, map_location='cpu', weights_only=False).cuda().eval()
-    mapper_dictionary = mapper.hparams.dictionary_sha256
-    if mapper_dictionary is not None and mapper_dictionary != module.reference_dictionary_sha256:
-        raise ValueError('The HYDRA mapper was trained on a different DELICS dictionary.')
 
     dataset = DelicsRadialDataset(
         Path(data['folder']),
@@ -72,7 +68,6 @@ def main() -> None:
         delics_noise_std=data['val_noise_std'],
         include_references=True,
     )
-    check_cache_dictionaries(dataset.files, module.reference_dictionary_sha256)
 
     def load(index: int) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         sample = cast(dict[str, torch.Tensor], dataset[index])
@@ -96,7 +91,6 @@ def main() -> None:
         'restoration': settings['restoration'],
         'val_noise_std': data['val_noise_std'],
         'val_slice_trim': data['val_slice_trim'],
-        'mapper_sha256': hashlib.sha256(args.mapper.read_bytes()).hexdigest(),
     }
     if args.tune:
         sampled_cases = {dataset.files[file_index][1] for file_index, _ in dataset.samples}
@@ -138,10 +132,6 @@ def main() -> None:
     regularization = args.regularization
     if regularization is None:
         tuned = json.loads((args.output / 'tuning.json').read_text())
-        if any(tuned.get(key) != value for key, value in tuning_inputs.items()):
-            raise ValueError('tuning.json does not match these inputs. Tune again before evaluating.')
-        if not math.isclose(tuned.get('lipschitz', math.nan), lipschitz, rel_tol=1e-5):
-            raise ValueError('The normal-operator norm has changed. Tune again before evaluating.')
         lipschitz = tuned['lipschitz']
         regularization = tuned['regularization']
     module.setup_acquisition()

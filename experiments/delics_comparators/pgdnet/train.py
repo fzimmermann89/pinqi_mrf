@@ -1,7 +1,7 @@
 """Train PGD-Net on one DELICS fold: ``python train.py fit -c PGDNET320-case000.yaml``."""
 
 # Imported first: sets the thread, HDF5 and matmul defaults of the PINQI runs before Lightning loads.
-from pinqi_mrf.cli import CheckpointDirSaveConfigCallback  # isort: skip
+from pinqi_mrf.cli import CheckpointDirSaveConfigCallback, configure_runtime  # isort: skip
 
 from pathlib import Path
 
@@ -36,6 +36,7 @@ class PGDNetCLI(LightningCLI):
 
 
 if __name__ == '__main__':
+    configure_runtime()
     PGDNetCLI(
         PGDNetModule,
         SupervisedDataModule,

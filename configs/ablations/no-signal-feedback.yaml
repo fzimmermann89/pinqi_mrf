@@ -1,2 +1,3 @@
 model:
-  use_signal_feedback: false
+  pinqi:
+    use_signal_feedback: false

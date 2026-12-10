@@ -11,7 +11,8 @@ import h5py
 import torch
 from supermrf import SuperMRFModule
 
-from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialDataset
+from pinqi_mrf.metrics import evaluate_map, parameter_mask
 
 
 def evaluate(
@@ -49,7 +50,6 @@ def evaluate(
     dataset: DelicsRadialDataset[Literal[True]] = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise_std, include_references=True
     )
-    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     rows = []
     seconds = []
     with h5py.File(output / 'maps.h5', 'w') as maps, torch.no_grad():
@@ -65,7 +65,7 @@ def evaluate(
             if device.type == 'cuda':
                 torch.cuda.synchronize()
             seconds.append(time.perf_counter() - start)
-            mask = model._parameter_mask(
+            mask = parameter_mask(
                 batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0']
             )
             group = maps.create_group(f'z{index:03d}')
@@ -76,11 +76,7 @@ def evaluate(
                 ('t2', batch['reference_t2'], t2, (0.0, 0.2)),
             ):
                 group.create_dataset(name, data=prediction[0].cpu().numpy())
-                prediction = prediction[:, None, None]
-                scores = model._evaluate_relaxation_time_validation(
-                    reference[:, None, None], prediction, prediction, mask, display_range
-                )
-                values = scores.export_scores()
+                values = evaluate_map(prediction, reference, mask, display_range).export_scores()
                 rows.append({'case': case, 'slice': index, 'parameter': name, 'method': 'supermrf', **values})
     with (output / 'metrics.csv').open('w') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -93,9 +89,9 @@ def evaluate(
         'checkpoint': str(checkpoint),
         'epoch': state['epoch'],
         'global_step': state['global_step'],
-        'spokes': model.hparams.n_timepoints,
+        'spokes': model.acquisition_config.n_timepoints,
         'noise': noise_std,
-        'inference_relaxation_bounds_seconds': model.hparams.relaxation_bounds,
+        'inference_relaxation_bounds_seconds': model.acquisition_config.relaxation_bounds,
         'clip_metrics_to_target_range': False,
         # The first slice includes NUFFT plan creation and is excluded.
         'seconds_per_slice': sum(seconds[1:]) / (len(seconds) - 1) if len(seconds) > 1 else None,

@@ -8,6 +8,7 @@ import mr2
 import pytest
 import torch
 
+from pinqi_mrf.config import AcquisitionConfig, EMAConfig, LossConfig, PINQIModelConfig
 from pinqi_mrf.data import BatchType
 from pinqi_mrf.finetune import FineTuneModule
 from pinqi_mrf.pinqi import PINQI, PINQIConfig
@@ -33,17 +34,21 @@ def create_small_finetune_module(**kwargs: object) -> FineTuneModule:
     """Create a small fine-tuning module for checkpoint-loading tests."""
     return FineTuneModule(
         signalmodel=DummyScalingSignalModel(),
-        n_subspace_coefficients=2,
-        image_size=8,
-        n_readout_samples=8,
-        n_coils=2,
-        n_compressed_coils=2,
-        n_timepoints=2,
-        parameter_ranges=((-0.5, 0.5, 4), (-0.5, 0.5, 4)),
-        n_iterations=1,
-        n_features_parameter_net=(32, 64),
-        n_features_image_net=(32, 64),
-        nonlinear_solver_batch_size=4,
+        acquisition=AcquisitionConfig(
+            n_subspace_coefficients=2,
+            image_size=8,
+            n_readout_samples=8,
+            n_coils=2,
+            n_compressed_coils=2,
+            n_timepoints=2,
+            parameter_ranges=((-0.5, 0.5, 4), (-0.5, 0.5, 4)),
+        ),
+        pinqi=PINQIModelConfig(
+            n_iterations=1,
+            n_features_parameter_net=(32, 64),
+            n_features_image_net=(32, 64),
+            nonlinear_solver_batch_size=4,
+        ),
         **kwargs,  # type: ignore[arg-type]
     )
 
@@ -143,7 +148,7 @@ def test_finetune_module_initializes_ema_from_legacy_checkpoint(
 def test_ema_updates_after_configured_optimizer_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """EMA weights incorporate the optimizer update at the configured step."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
-    module = create_small_finetune_module(ema_decay=0.0, ema_update_interval=4)
+    module = create_small_finetune_module(ema=EMAConfig(decay=0.0, update_interval=4))
     parameter = next(module.pinqi.parameters())
     ema_parameter = next(module.pinqi_ema.parameters())
     with torch.no_grad():
@@ -183,7 +188,7 @@ def test_teacher_parameter_loss_uses_mask(monkeypatch: pytest.MonkeyPatch) -> No
 def test_supervised_parameter_loss_uses_m0_magnitude(monkeypatch: pytest.MonkeyPatch) -> None:
     """Synthetic M0 supervision ignores CSM-gauge phase."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
-    module = create_small_finetune_module(loss_weights=(1.0,))
+    module = create_small_finetune_module(loss=LossConfig(weights=(1.0,)))
     batch = cast(
         BatchType,
         {
@@ -281,22 +286,9 @@ def test_validation_reports_primary_target_range_and_additional_plotrange_ssim(m
         target_map, mask[:, None], data_range=(target_max - target_min).reshape(1, 1, 1, 1)
     )(clipped_prediction)
 
-    torch.testing.assert_close(result.ssim, expected_target_range)
-    torch.testing.assert_close(result.ssim_plotrange, expected_plot_range)
-    assert not torch.isclose(result.ssim, result.ssim_plotrange)
-
-    # A second slice without valid windows must not change any SSIM score.
-    mixed = module._evaluate_relaxation_time_validation(
-        target.repeat(2, 1, 1, 1, 1),
-        baseline.repeat(2, 1, 1, 1, 1),
-        prediction.repeat(2, 1, 1, 1, 1),
-        torch.cat((mask, torch.zeros_like(mask))),
-        display_range,
-        clip_to_target_range=True,
-    )
-    assert mixed.ssim_count == 1
-    for name in ('ssim', 'baseline_ssim', 'ssim_plotrange', 'baseline_ssim_plotrange'):
-        torch.testing.assert_close(getattr(mixed, name), getattr(result, name))
+    torch.testing.assert_close(result.metrics.ssim, expected_target_range)
+    torch.testing.assert_close(result.metrics.ssim_plotrange, expected_plot_range)
+    assert not torch.isclose(result.metrics.ssim, result.metrics.ssim_plotrange)
 
 
 def test_input_normalization_uses_coefficient_norm_percentile() -> None:

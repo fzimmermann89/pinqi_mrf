@@ -15,7 +15,7 @@ import h5py
 import torch
 from pgdnet import PGDNetModule
 
-from pinqi_mrf.data import DelicsRadialDataset, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialDataset
 
 
 def evaluate(
@@ -55,7 +55,6 @@ def evaluate(
     dataset = DelicsRadialDataset(
         folder, case_ids=[case], slice_trim=slice_trim, delics_noise_std=noise, include_references=True
     )
-    check_cache_dictionaries(dataset.files, model.reference_dictionary_sha256)
     rows = []
     seconds = 0.0
     output.mkdir(parents=True, exist_ok=False)
@@ -102,7 +101,7 @@ def evaluate(
         'checkpoint': str(checkpoint),
         'epoch': state['epoch'],
         'global_step': state['global_step'],
-        'spokes': model.hparams.n_timepoints,
+        'spokes': model.acquisition_config.n_timepoints,
         'noise': noise,
         'slices': len(dataset),
         'seconds_per_slice_pgdnet': seconds / len(dataset),

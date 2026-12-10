@@ -10,7 +10,7 @@ metrics; its Toeplitz operator and operator scaling are not used.
 """
 
 import copy
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,6 @@ from guided_diffusion.nn import update_ema
 from guided_diffusion.respace import SpacedDiffusion, space_timesteps
 from guided_diffusion.unet import MRFModel
 from lightning.pytorch.core.optimizer import LightningOptimizer
-from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.pinqi import ParameterTuple
@@ -115,9 +114,7 @@ class DiphModule(BaseModule):
         attention_resolutions: Sequence[int] = (32, 16, 8),
         num_heads: int = 4,
         diffusion_steps: int = 1000,
-        lr: float = 1e-4,
         lr_anneal_steps: int = 150_000,
-        ema_decay: float = 0.9999,
         sampling_steps: int = 30,
         lmbda: float = 1e-4,
         tau: float = 0.01,
@@ -143,12 +140,8 @@ class DiphModule(BaseModule):
             Attention heads.
         diffusion_steps
             Number of training diffusion steps with linear betas from 1e-4 to 0.02.
-        lr
-            Initial learning rate.
         lr_anneal_steps
             Step at which the linearly decayed learning rate would reach zero.
-        ema_decay
-            Decay of the weight average used for sampling, updated after every step.
         sampling_steps
             Number K of evenly respaced reverse steps.
         lmbda
@@ -168,7 +161,7 @@ class DiphModule(BaseModule):
         """
         if lmbda <= 0 or tau <= 0 or not 0 <= xi <= 1:
             raise ValueError('lmbda and tau must be positive and xi must lie in [0, 1].')
-        super().__init__(lr=lr, ema_decay=ema_decay, **kwargs)  # type: ignore[arg-type]
+        super().__init__(**kwargs)  # type: ignore[arg-type]
         self.save_hyperparameters(
             {
                 'num_channels': num_channels,
@@ -188,8 +181,8 @@ class DiphModule(BaseModule):
             }
         )
         del self.pinqi, self.pinqi_ema
-        image_size = self.hparams.image_size
-        n_channels = 2 * self.hparams.n_subspace_coefficients
+        image_size = self.acquisition_config.image_size
+        n_channels = 2 * self.acquisition_config.n_subspace_coefficients
         self.denoiser = MRFModel(
             image_size=image_size,
             in_channels=n_channels,
@@ -218,29 +211,11 @@ class DiphModule(BaseModule):
             rescale_timesteps=False,
         )
 
-    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Keep the saved subject split when restoring a training run."""
-        super().on_load_checkpoint(checkpoint)
-        if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
-            data = self.trainer.datamodule  # type: ignore[attr-defined]
-            saved = checkpoint.get('datamodule_hyper_parameters')
-            if not isinstance(saved, Mapping) or any(
-                set(saved.get(key, ())) != set(data.hparams[key]) for key in ('train_case_ids', 'val_case_ids')
-            ):
-                raise ValueError('The checkpoint uses a different DiPh subject split.')
-
     def on_fit_start(self) -> None:
-        """Verify the basis of the cached targets and take the normalization of the training subjects."""
+        """Take the normalization of the training subjects and initialize training diffusion."""
         data = self.trainer.datamodule  # type: ignore[attr-defined]
-        basis = temporal_basis(self)
-        if data.basis.shape != basis.shape or not torch.allclose(data.basis.to(basis), basis, atol=1e-5):
-            raise ValueError('The prepared targets use another temporal basis than this model.')
-        if not np.isfinite(data.scale) or data.scale <= 0:
-            raise ValueError(f'The training coefficient scale must be finite and positive, got {data.scale}.')
         if self.trainer.ckpt_path is None:
             self.scale.fill_(data.scale)
-        elif not torch.isclose(self.scale, self.scale.new_tensor(data.scale)):
-            raise ValueError('The checkpoint uses a different DiPh coefficient scale.')
         self._training_diffusion = self.diffusion(self.hparams.diffusion_steps)
 
     def training_step(self, batch: torch.Tensor, _batch_idx: int) -> torch.Tensor:
@@ -260,11 +235,11 @@ class DiphModule(BaseModule):
     ) -> None:
         """Update the weights and their exponential moving average."""
         pl.LightningModule.optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure)
-        update_ema(self.denoiser_ema.parameters(), self.denoiser.parameters(), rate=self.hparams.ema_decay)
+        update_ema(self.denoiser_ema.parameters(), self.denoiser.parameters(), rate=self.ema_config.decay)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use AdamW without weight decay and the linear decay of the released training script."""
-        optimizer = torch.optim.AdamW(self.denoiser.parameters(), lr=self.hparams.lr, weight_decay=0.0)
+        optimizer = torch.optim.AdamW(self.denoiser.parameters(), lr=self.optimizer_config.lr, weight_decay=0.0)
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer, lambda step: max(0.0, 1 - step / self.hparams.lr_anneal_steps)
         )

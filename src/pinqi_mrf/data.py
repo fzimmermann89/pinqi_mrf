@@ -81,15 +81,6 @@ class ValidationLoaderType(StrEnum):
 IncludeReferences = TypeVar('IncludeReferences', Literal[False], Literal[True])
 
 
-def check_cache_dictionaries(files: Sequence[tuple[Path, str]], dictionary_sha256: str | None) -> None:
-    """Require tagged radial caches to match the dictionary used by the model."""
-    for path, case in files:
-        with h5py.File(path, 'r') as cached:
-            expected = cached.attrs.get('dictionary_sha256')
-        if expected is not None and dictionary_sha256 != expected:
-            raise ValueError(f'The model dictionary does not match the prepared cache for {case}.')
-
-
 class DelicsRadialDataset(
     torch.utils.data.Dataset[DelicsRadialBatch | DelicsRadialReferenceBatch],
     Generic[IncludeReferences],
@@ -415,39 +406,7 @@ class BrainwebDataset(torch.utils.data.Dataset):
         global_m0_magnitude_range: tuple[float, float] = (0.7, 1.3),
         random: bool = True,
     ) -> None:
-        """Initialize MR2 affine and spherical-harmonic/multiscale map augmentation.
-
-        Independent M0, T1 and T2 fields combine smooth degree-four variation with
-        finer multiscale variation. M0 strength is drawn uniformly from its range;
-        T1 and T2 strengths are drawn from zero to the relaxation-map maximum.
-        M0 degree-two coefficients have twice the default spread; a separate quadratic
-        centre-to-edge multiplier adds 20 to 80% peripheral brightening by default.
-        Spatial phase uses degree two. The strength in radians scales the in-mask
-        90th percentile of the absolute centered phase, rather than its maximum.
-        Validation uses the same map augmentation with fixed slice seeds.
-        """
-        strengths = (
-            spatial_smooth_fraction,
-            *spatial_m0_smooth_range,
-            spatial_noise_fraction,
-            spatial_m0_degree_two_scale,
-            *spatial_m0_radial_range,
-            spatial_phase_max_rad,
-        )
-        if not all(map(math.isfinite, strengths)):
-            raise ValueError('Spatial augmentation strengths and ranges must be finite.')
-        if (
-            min(spatial_smooth_fraction, *spatial_m0_smooth_range, spatial_noise_fraction) < 0
-            or spatial_m0_smooth_range[0] > spatial_m0_smooth_range[1]
-            or max(spatial_smooth_fraction, spatial_m0_smooth_range[1]) + spatial_noise_fraction >= 1
-        ):
-            raise ValueError('Spatial magnitude fractions must be non-negative and sum to less than one.')
-        if not 0 <= spatial_m0_degree_two_scale <= 100:
-            raise ValueError('M0 degree-two harmonic scaling must be between zero and 100.')
-        if not 0 <= spatial_m0_radial_range[0] <= spatial_m0_radial_range[1] <= 1:
-            raise ValueError('M0 radial brightening must use ordered fractions between zero and one.')
-        if not 0 <= spatial_phase_max_rad <= math.tau:
-            raise ValueError('Spatial phase strength must be between zero and 2*pi radians.')
+        """Initialize MR2 affine and spherical-harmonic/multiscale map augmentation."""
         self.matrix_size = mr2.data.SpatialDimension(1, size, size)
         self.n_coils = n_coils
         self.noise = noise
