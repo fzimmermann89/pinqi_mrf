@@ -19,5 +19,6 @@ model:
     adam_beta1: 0.9
     scalar_lr_multiplier: 3.0
 trainer:
+  check_val_every_n_epoch: 4
   gradient_clip_val: 0.5
   max_epochs: 100
