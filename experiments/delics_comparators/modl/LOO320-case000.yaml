@@ -77,5 +77,7 @@ trainer:
   - class_path: lightning.pytorch.callbacks.ModelCheckpoint
     init_args:
       dirpath: checkpoints/MoDL-case000
-      save_top_k: 0
+      save_top_k: 1
       save_last: true
+      save_on_train_epoch_end: true
+      enable_version_counter: false
