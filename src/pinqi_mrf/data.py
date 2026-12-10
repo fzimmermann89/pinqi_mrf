@@ -208,7 +208,7 @@ class DelicsRadialDataModule(pl.LightningDataModule):
 
     def __init__(
         self,
-        folder: Path = Path('/scratch/zimmer08/delics/radial_kspace_new'),
+        folder: Path = Path('/scratch2/fast/zimmer08/delics/radial'),
         *,
         train_case_ids: Sequence[str] | None = None,
         val_case_ids: Sequence[str] = ('case000', 'case007', 'case100'),
@@ -526,7 +526,7 @@ class DataModule(pl.LightningDataModule):
         self,
         folder: Path = mr2.phantoms.brainweb.CACHE_DIR_BRAINWEB,
         *,
-        delics_folder: Path = Path('/scratch/zimmer08/delics/radial_kspace_new'),
+        delics_folder: Path = Path('/scratch2/fast/zimmer08/delics/radial'),
         delics_val_case_ids: Sequence[str] = ('case000', 'case007', 'case100'),
         delics_case_glob: str = 'delics_radial_case*.h5',
         size: int = 256,
@@ -696,7 +696,7 @@ class PretrainDataModule(DataModule):
         self,
         folder: Path = mr2.phantoms.brainweb.CACHE_DIR_BRAINWEB,
         *,
-        delics_val_folder: Path = Path('/scratch/zimmer08/delics/radial_kspace_new'),
+        delics_val_folder: Path = Path('/scratch2/fast/zimmer08/delics/radial'),
         delics_val_case_ids: Sequence[str] = ('case000', 'case007', 'case100'),
         size: int = 256,
         n_coils: int = 12,
@@ -751,7 +751,7 @@ class FineTuneDataModule(DataModule):
 
     def __init__(
         self,
-        folder: Path = Path('/scratch/zimmer08/delics/radial_kspace_new'),
+        folder: Path = Path('/scratch2/fast/zimmer08/delics/radial'),
         *,
         val_case_ids: Sequence[str] = ('case000', 'case007', 'case100'),
         train_case_ids: Sequence[str] | None = None,

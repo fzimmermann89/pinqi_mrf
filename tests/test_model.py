@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, Literal, cast
 
 import mr2
 import pytest
@@ -11,7 +11,9 @@ import torch
 from pinqi_mrf.config import AcquisitionConfig, EMAConfig, LossConfig, PINQIModelConfig
 from pinqi_mrf.data import BatchType
 from pinqi_mrf.finetune import FineTuneModule
+from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import PINQI, PINQIConfig
+from pinqi_mrf.signal_models import SubspaceLookup
 
 
 class DummyScalingSignalModel(mr2.operators.SignalModel[torch.Tensor, torch.Tensor, torch.Tensor]):
@@ -19,6 +21,7 @@ class DummyScalingSignalModel(mr2.operators.SignalModel[torch.Tensor, torch.Tens
 
     def forward(self, m0: torch.Tensor, p1: torch.Tensor, p2: torch.Tensor) -> tuple[torch.Tensor]:
         """Evaluate the dummy signal model."""
+        m0, p1, p2 = torch.broadcast_tensors(m0, p1, p2)
         signal = torch.stack(
             (
                 1 + p1,
@@ -325,3 +328,87 @@ def test_project_parameters_clamps_to_model_support() -> None:
     torch.testing.assert_close(projected[0].imag, torch.tensor([-4.0, 0.5]))
     torch.testing.assert_close(projected[1], torch.tensor([-0.5, 0.25]))
     torch.testing.assert_close(projected[2], torch.tensor([0.5, 0.75]))
+
+
+@pytest.mark.parametrize('parameter_prior', ['map', 'image'])
+def test_pinqi_supports_map_and_image_parameter_priors(monkeypatch: pytest.MonkeyPatch, parameter_prior: str) -> None:
+    """PINQI supports both priors with spatial and per-mode regularization starting at 1.0x."""
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    torch.manual_seed(0)
+    ranges = ((-0.5, 0.5, 4), (-0.5, 0.5, 4))
+    signalmodel = SubspaceLookup(
+        signalmodel=DummyScalingSignalModel(),
+        n_subspace_coefficients=2,
+        parameter_transform=LogRelaxationTransform(((0.1, 4.0), (0.01, 2.5))),
+        parameter_ranges=ranges,
+        n_timepoints=3,
+    )
+    pinqi = PINQI(
+        signalmodel=signalmodel,
+        n_subspace_coefficients=2,
+        n_iterations=2,
+        n_features_parameter_net=(16, 32),
+        n_features_image_net=(16, 32),
+        parameter_ranges=ranges,
+        parameter_prior=cast(Literal['image', 'map'], parameter_prior),
+        spatial_regularization=True,
+        per_mode_regularization=True,
+        initial_cg_iterations=2,
+        image_cg_iterations=2,
+        nonlinear_solver_batch_size=16,
+        phase_normalize_inputs=False,
+        normalize_inputs=False,
+    )
+    image = torch.randn(1, 2, 1, 1, 8, 8, dtype=torch.complex64)
+    previous = (
+        torch.ones(1, 1, 1, 8, 8, dtype=torch.complex64),
+        torch.zeros(1, 1, 1, 8, 8),
+        torch.zeros(1, 1, 1, 8, 8),
+    )
+    _img_reg, img_weight = pinqi.get_image_reg(image, 0)
+    _param_reg, param_weight = pinqi.get_parameter_reg(image, previous, 0)
+    assert img_weight is not None and param_weight is not None
+    torch.testing.assert_close(img_weight, torch.ones_like(img_weight))
+    torch.testing.assert_close(param_weight, torch.ones_like(param_weight))
+
+    coil_rhs = torch.randn(1, 2, 2, 1, 8, 8, dtype=torch.complex64)
+    csm = torch.ones(1, 2, 1, 8, 8, dtype=torch.complex64) / (2.0**0.5)
+    images, parameters, _csm = pinqi(coil_rhs, csm, mr2.operators.IdentityOp())
+    assert len(images) == 3
+    assert len(parameters) == 2
+    assert pinqi.mode_lambdas_raw is not None
+    assert pinqi.mode_lambdas_raw.shape == (2, 2, 2)
+    loss = torch.stack([p.abs().mean() for p in parameters[-1]]).sum()
+    loss.backward()
+    assert pinqi.mode_lambdas_raw.grad is not None
+    assert torch.isfinite(pinqi.mode_lambdas_raw.grad).all()
+
+
+def test_mode_lambdas_use_scalar_optimizer_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-mode weights land in the scalar optimizer group with zero weight decay."""
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    module = FineTuneModule(
+        signalmodel=DummyScalingSignalModel(),
+        acquisition=AcquisitionConfig(
+            n_subspace_coefficients=2,
+            image_size=8,
+            n_readout_samples=8,
+            n_coils=2,
+            n_compressed_coils=2,
+            n_timepoints=2,
+            parameter_ranges=((-0.5, 0.5, 4), (-0.5, 0.5, 4)),
+        ),
+        pinqi=PINQIModelConfig(
+            n_iterations=1,
+            n_features_parameter_net=(16, 32),
+            n_features_image_net=(16, 32),
+            nonlinear_solver_batch_size=4,
+            per_mode_regularization=True,
+        ),
+    )
+    module._trainer = cast(Any, SimpleNamespace(estimated_stepping_batches=100))
+    opt_cfg = module.configure_optimizers()
+    scalar_group = opt_cfg['optimizer'].param_groups[1]
+    assert module.pinqi.mode_lambdas_raw is not None
+    assert any(p is module.pinqi.mode_lambdas_raw for p in scalar_group['params'])
+    assert scalar_group['weight_decay'] == 0.0

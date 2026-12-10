@@ -2,7 +2,7 @@
 
 import os
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PosixPath
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -224,6 +224,7 @@ def configure_runtime() -> None:
     torch.set_float32_matmul_precision('high')
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch.serialization.add_safe_globals([PosixPath])
 
 
 def main(cli_type: type[PinqiLightningCLI] = PinqiLightningCLI) -> None:

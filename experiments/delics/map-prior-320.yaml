@@ -1,0 +1,13 @@
+model:
+  pinqi:
+    parameter_prior: map
+    initial_cg_iterations: 20
+    spatial_regularization: true
+    spatial_regularization_bound: 5.0
+    per_mode_regularization: false
+  optimizer:
+    lr_schedule: warmup_constant
+    scalar_lr_multiplier: 3.0
+trainer:
+  gradient_clip_val: 0.5
+  max_epochs: 100

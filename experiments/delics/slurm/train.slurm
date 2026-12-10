@@ -104,7 +104,7 @@ fi
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 export HDF5_USE_FILE_LOCKING=FALSE MPLBACKEND=Agg
-srun --unbuffered "$python" -u -m "${PINQI_ENTRYPOINT:-pinqi_mrf.cli}" supervised \
+srun --unbuffered "$python" -u -m pinqi_mrf.cli supervised \
     -c "$experiment/x3-320.yaml" -c "$experiment/folds/$fold.yaml" \
     --data.folder "$data/radial" --data.frame_folder "$data/frames" \
     --model.acquisition.reference_dictionary "$DELICS_DICTIONARY" \

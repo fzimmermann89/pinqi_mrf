@@ -136,6 +136,18 @@ class LossConfig(ConfigModel):
 class PINQIModelConfig(ConfigModel):
     """Architecture and unrolled-solver settings for PINQI."""
 
+    parameter_prior: Literal['image', 'map'] = 'image'
+    """Input to the parameter U-Net: subspace images ('image') or previous parameter maps ('map')."""
+
+    spatial_regularization: bool = False
+    """Predict bounded voxel-wise multipliers for image-prior and parameter-prior weights."""
+
+    spatial_regularization_bound: float = Field(default=5.0, gt=1.0)
+    """Maximum multiplier B for spatial weights in [1/B, B]."""
+
+    per_mode_regularization: bool = False
+    """Learn per-subspace-mode scalar multipliers on image and signal-coupling CG weights."""
+
     n_iterations: int = Field(default=4, ge=1)
     """Number of unrolled PINQI iterations."""
 
