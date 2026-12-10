@@ -30,7 +30,7 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
     module
         Canonical module on the preparation device, defining basis, dictionary and sensitivity estimation.
     frames_path
-        Subject file written by ``pinqi_mrf.prepare_delics_frames`` with frames and reference maps.
+        Subject file written by ``experiments/delics/preparation/prepare.py`` with frames and reference maps.
     output
         Destination with ``coefficients`` (slice, coefficient, y, x), ``slice_index`` and ``basis``.
     """
@@ -67,7 +67,6 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
             density = (atoms.conj() * combined).sum(0) / atoms.abs().square().sum(0).clamp_min(1e-12)
             coefficients.append((torch.where(valid, density, 0.0) * atoms).cpu().numpy())
             slices.append(int(cached[name].attrs['slice_index']))
-            source = {key: cached[name].attrs[key] for key in ('case', 'signal_scale', 'source_file')}
     if not np.isfinite(np.stack(coefficients)).all():
         raise ValueError(f'Nonfinite synthesized targets for {frames_path}.')
     temporary = output.with_suffix('.h5.tmp')
@@ -75,7 +74,7 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
         target.create_dataset('coefficients', data=np.stack(coefficients), compression='lzf', shuffle=True)
         target.create_dataset('slice_index', data=np.array(slices))
         target.create_dataset('basis', data=basis.cpu().resolve_conj().numpy())
-        target.attrs.update(source, frames_file=str(frames_path))
+        target.attrs.update(case=frames_path.name.split('-')[0], frames_file=str(frames_path))
     temporary.replace(output)
 
 
@@ -83,7 +82,9 @@ def main() -> None:
     """Prepare explicitly named subjects with the acquisition arguments of a training configuration."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True, help='Training YAML; any fold has the same model.')
-    parser.add_argument('--frame-folder', type=Path, required=True, help='Cache of pinqi_mrf.prepare_delics_frames.')
+    parser.add_argument(
+        '--frame-folder', type=Path, required=True, help='Frame cache of experiments/delics/preparation/prepare.py.'
+    )
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--case-ids', nargs='+', required=True)
     parser.add_argument('--device', default='cuda')

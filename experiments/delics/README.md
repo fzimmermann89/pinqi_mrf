@@ -31,9 +31,10 @@ To use the original activation memory budget, add
 `-c experiments/delics/activation-memory-budget.yaml` on a PyTorch build that
 supports `activation_memory_budget`. The base config leaves it unset.
 
-The cache holds `frames/caseNNN-t352-c8.h5` and `radial/delics_radial_caseNNN.h5`.
-Install the `delics` extra to use cuFINUFFT 2.5.1 or later for frame preparation.
-The original cache retains 352 frames; the 320-spoke recipe reads only the prefix.
+The cache holds `frames/caseNNN-t352-c8.h5` and `radial/delics_radial_caseNNN.h5`,
+written by the scripts in [`preparation/`](preparation/README.md).
+Install the `delics` extra to use cuFINUFFT 2.5.1 or later for frame training.
+The cache retains 352 frames; the 320-spoke recipe reads only the prefix.
 The launcher stages the fold on node-local storage when available and pins the
 staged files for the lifetime of the job. Keep the source cache unchanged during
 staging and for the entire job on nodes without local storage. Set
