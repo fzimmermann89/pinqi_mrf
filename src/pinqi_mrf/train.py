@@ -152,8 +152,7 @@ class BaseModule(pl.LightningModule):
         self.subspace_gram: SubspaceNonUniformFastFourierOpGramOp | None = None
         self.subspace_gram_scale: torch.Tensor | None = None
         self.noise_sampler: WhiteKspaceSubspaceRhsNoiseSampler | None = None
-        self._val_nufft_cache: dict[torch.device, mr2.operators.NonUniformFastFourierOp] = {}
-        self._val_kspace_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, ParameterTuple]] = {}
+        self._val_cache: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
 
     def on_save_checkpoint(self, checkpoint: dict[str, object]) -> None:
         """Omit runtime acquisition caches from saved checkpoints."""
@@ -187,10 +186,9 @@ class BaseModule(pl.LightningModule):
         self.setup_acquisition()
 
     def teardown(self, stage: str) -> None:
-        """Release cached validation operators and fixed inputs."""
+        """Release cached fixed validation inputs."""
         _ = stage
-        self._val_nufft_cache.clear()
-        self._val_kspace_cache.clear()
+        self._val_cache.clear()
 
     def on_validation_epoch_start(self) -> None:
         """Reset validation figure buffers at the start of each validation epoch."""
@@ -241,7 +239,6 @@ class BaseModule(pl.LightningModule):
             noise_subspace_gram = subspace_gram
 
         self.subspace_gram = cast(SubspaceNonUniformFastFourierOpGramOp, subspace_gram)
-        self._val_nufft_cache[self.device] = nufft_op
         self.subspace_gram_scale = (
             self.estimate_subspace_gram_scale(self.subspace_gram) if self.acquisition_config.weight_scaling else None
         )
@@ -525,6 +522,27 @@ class BaseModule(pl.LightningModule):
             'time coeff, batch time coil z y x -> batch coeff coil z y x',
         )
 
+    def _fixed_full_kspace_inputs(self, kspace: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Compute weight-independent validation RHS, initial CSM, and baseline maps."""
+        if self.subspace_gram is None:
+            raise RuntimeError('Acquisition operators have not been initialized.')
+        acquisition = self.acquisition.to(self.device)
+        subspace_basis = self.signalmodel.pca.compression_matrix.mH
+        if subspace_basis.ndim > 2:
+            subspace_basis = subspace_basis.squeeze(tuple(range(subspace_basis.ndim - 2)))
+        nufft = mr2.operators.NonUniformFastFourierOp(
+            direction=(-2, -1),
+            recon_matrix=self.matrix_size,
+            encoding_matrix=self.matrix_size,
+            traj=acquisition.trajectory.to(self.device),
+        )
+        coil_rhs = self.build_coil_rhs(kspace, acquisition, subspace_basis, nufft, coilwise=True)
+        coil_rhs, csm_initial = self.compress_coils(coil_rhs, self.estimate_initial_csm(coil_rhs))
+        rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
+        rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
+        baseline_parameters = self.baseline(rhs, normal_op)
+        return (coil_rhs, csm_initial, *baseline_parameters)
+
     def reconstruct_full_kspace(
         self,
         kspace: torch.Tensor,
@@ -532,41 +550,14 @@ class BaseModule(pl.LightningModule):
         cache_key: tuple[int, int] | None = None,
     ) -> tuple[ParameterTuple, ParameterTuple]:
         """Reconstruct PINQI and baseline parameter maps from full k-space."""
-        if self.subspace_gram is None:
-            raise RuntimeError('Acquisition operators have not been initialized.')
-        cached = self._val_kspace_cache.get(cache_key) if cache_key is not None else None
-        if cached is not None:
-            coil_rhs_cpu, csm_cpu, baseline_cpu = cached
-            coil_rhs = coil_rhs_cpu.to(self.device)
-            csm_initial = csm_cpu.to(self.device)
-            baseline_parameters = tuple(parameter.to(self.device) for parameter in baseline_cpu)
-        else:
-            acquisition = self.acquisition.to(self.device)
-            subspace_basis = self.signalmodel.pca.compression_matrix.mH
-            if subspace_basis.ndim > 2:
-                subspace_basis = subspace_basis.squeeze(tuple(range(subspace_basis.ndim - 2)))
-            nufft = self._val_nufft_cache.get(self.device)
-            if nufft is None:
-                nufft = mr2.operators.NonUniformFastFourierOp(
-                    direction=(-2, -1),
-                    recon_matrix=self.matrix_size,
-                    encoding_matrix=self.matrix_size,
-                    traj=acquisition.trajectory.to(self.device),
-                )
-                self._val_nufft_cache[self.device] = nufft
-            coil_rhs = self.build_coil_rhs(kspace, acquisition, subspace_basis, nufft, coilwise=True)
-            coil_rhs, csm_initial = self.compress_coils(coil_rhs, self.estimate_initial_csm(coil_rhs))
-            rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
-            rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
-            baseline_parameters = self.baseline(rhs, normal_op)
+        fixed = self._val_cache.get(cache_key) if cache_key is not None else None
+        if fixed is None:
+            fixed = self._fixed_full_kspace_inputs(kspace)
             if cache_key is not None:
-                self._val_kspace_cache[cache_key] = (
-                    coil_rhs.detach().cpu(),
-                    csm_initial.detach().cpu(),
-                    tuple(parameter.detach().cpu() for parameter in baseline_parameters),
-                )
+                self._val_cache[cache_key] = tuple(tensor.cpu() for tensor in fixed)
+        coil_rhs, csm_initial, *baseline = (tensor.to(self.device) for tensor in fixed)
         _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
-        return parameters[-1], baseline_parameters
+        return parameters[-1], tuple(baseline)
 
     def on_validation_epoch_end(self) -> None:
         """Log validation images to W&B."""
@@ -818,10 +809,9 @@ class BaseModule(pl.LightningModule):
         dataloader_idx: int,
     ) -> None:
         """Run one full-k-space validation step."""
-        cache_key = (
-            (dataloader_idx, batch_idx) if self._trainer is not None and not self.trainer.sanity_checking else None
+        prediction_parameters, baseline_parameters = self.reconstruct_full_kspace(
+            batch['kspace'], cache_key=(dataloader_idx, batch_idx)
         )
-        prediction_parameters, baseline_parameters = self.reconstruct_full_kspace(batch['kspace'], cache_key=cache_key)
         mask = batch['mask'].to(self.device).bool()
         prefix = f'val_{dataloader_idx}'
         result = self.evaluate_parameter_validation(

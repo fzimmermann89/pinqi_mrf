@@ -417,11 +417,9 @@ def test_mode_lambdas_use_scalar_optimizer_group(monkeypatch: pytest.MonkeyPatch
 
 
 def test_reconstruct_full_kspace_caches_fixed_inputs_and_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validation caching reuses RHS, CSM, and baseline across epochs without polluting state_dict."""
+    """Validation caching reuses RHS, CSM, and baseline across epochs and skips caching when cache_key is None."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
     module = create_small_finetune_module()
-    module.subspace_gram = cast(Any, mr2.operators.IdentityOp())
-    module._val_nufft_cache[module.device] = cast(Any, object())
     coil_rhs = torch.randn(1, 2, 2, 1, 8, 8, dtype=torch.complex64)
     csm = torch.ones(1, 2, 1, 8, 8, dtype=torch.complex64)
     base_params = (
@@ -434,15 +432,11 @@ def test_reconstruct_full_kspace_caches_fixed_inputs_and_baseline(monkeypatch: p
         0.1 * torch.ones(1, 1, 1, 8, 8),
         -0.1 * torch.ones(1, 1, 1, 8, 8),
     )
-    calls = {'rhs': 0, 'baseline': 0, 'forward': 0}
+    calls = {'fixed': 0, 'forward': 0}
 
-    def fake_build_coil_rhs(*_args: object, **_kwargs: object) -> torch.Tensor:
-        calls['rhs'] += 1
-        return coil_rhs
-
-    def fake_baseline(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, ...]:
-        calls['baseline'] += 1
-        return base_params
+    def fake_fixed(_kspace: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        calls['fixed'] += 1
+        return (coil_rhs, csm, *base_params)
 
     def fake_forward(
         *_args: object, **_kwargs: object
@@ -450,24 +444,19 @@ def test_reconstruct_full_kspace_caches_fixed_inputs_and_baseline(monkeypatch: p
         calls['forward'] += 1
         return [], [pred_params], csm
 
-    monkeypatch.setattr(module, 'build_coil_rhs', fake_build_coil_rhs)
-    monkeypatch.setattr(module, 'estimate_initial_csm', lambda _rhs: csm)
-    monkeypatch.setattr(module, 'compress_coils', lambda r, c: (r, c))
-    monkeypatch.setattr(module.baseline, 'forward', fake_baseline)
+    monkeypatch.setattr(module, '_fixed_full_kspace_inputs', fake_fixed)
     monkeypatch.setattr(module, 'forward', fake_forward)
-    pca = torch.nn.Module()
-    pca.register_buffer('compression_matrix', torch.eye(2, dtype=torch.complex64))
-    monkeypatch.setattr(module.signalmodel, 'pca', pca, raising=False)
 
     kspace = torch.zeros(1, 2, 2, 1, 8, dtype=torch.complex64)
+    module.reconstruct_full_kspace(kspace)
+    assert not module._val_cache
     p1, b1 = module.reconstruct_full_kspace(kspace, cache_key=(0, 0))
     p2, b2 = module.reconstruct_full_kspace(kspace, cache_key=(0, 0))
 
-    assert calls == {'rhs': 1, 'baseline': 1, 'forward': 2}
+    assert calls == {'fixed': 2, 'forward': 3}
     for a, b in zip(b1, b2, strict=True):
         torch.testing.assert_close(a, b)
     for a, b in zip(p1, p2, strict=True):
         torch.testing.assert_close(a, b)
-    assert not any('_val_' in key for key in module.state_dict())
     module.teardown('fit')
-    assert not module._val_kspace_cache and not module._val_nufft_cache
+    assert not module._val_cache

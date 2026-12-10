@@ -213,10 +213,7 @@ class SupervisedModule(BaseModule):
 
     def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int, dataloader_idx: int) -> None:
         """Report unrestricted errors as primary metrics and clipped errors separately."""
-        cache_key = (
-            (dataloader_idx, batch_idx) if self._trainer is not None and not self.trainer.sanity_checking else None
-        )
-        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'], cache_key=cache_key)
+        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'], cache_key=(dataloader_idx, batch_idx))
         mask = batch['mask'].to(self.device).bool()
         prefix = f'val_{dataloader_idx}'
         for clipped, metric_prefix in [(False, prefix), (True, f'{prefix}_clipped')]:
