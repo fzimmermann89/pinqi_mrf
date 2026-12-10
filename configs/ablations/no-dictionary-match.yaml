@@ -1,3 +1,4 @@
 model:
   pinqi:
+    parameter_prior: image
     use_dictionary_match: false

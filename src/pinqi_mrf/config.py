@@ -136,10 +136,10 @@ class LossConfig(ConfigModel):
 class PINQIModelConfig(ConfigModel):
     """Architecture and unrolled-solver settings for PINQI."""
 
-    parameter_prior: Literal['image', 'map'] = 'image'
-    """Input to the parameter U-Net: subspace images ('image') or previous parameter maps ('map')."""
+    parameter_prior: Literal['image', 'map'] = 'map'
+    """Input to the parameter U-Net: previous parameter maps ('map') or subspace images ('image')."""
 
-    spatial_regularization: bool = False
+    spatial_regularization: bool = True
     """Predict bounded voxel-wise multipliers for image-prior and parameter-prior weights."""
 
     spatial_regularization_bound: float = Field(default=5.0, gt=1.0)
@@ -169,7 +169,7 @@ class PINQIModelConfig(ConfigModel):
     phase_normalization_shape: tuple[int, int] = (32, 32)
     """Low-resolution matrix size for smooth phase estimation."""
 
-    initial_cg_iterations: int = Field(default=5, ge=1)
+    initial_cg_iterations: int = Field(default=20, ge=1)
     """CG iterations for the initial subspace reconstruction."""
 
     initial_cg_regularization: float = Field(default=1e-2, ge=0.0)

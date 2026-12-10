@@ -45,8 +45,8 @@ class PINQIConfig:
     image_cg_iterations: int
     image_cg_tolerance: float
     n_parameter_priors: int
-    parameter_prior: ParameterPrior = 'image'
-    spatial_regularization: bool = False
+    parameter_prior: ParameterPrior = 'map'
+    spatial_regularization: bool = True
     spatial_regularization_bound: float = 5.0
 
 
@@ -64,8 +64,8 @@ class PINQI(torch.nn.Module):
         n_features_parameter_net: Sequence[int],
         n_features_image_net: Sequence[int],
         parameter_ranges: tuple[tuple[float, float, int], ...],
-        parameter_prior: ParameterPrior = 'image',
-        spatial_regularization: bool = False,
+        parameter_prior: ParameterPrior = 'map',
+        spatial_regularization: bool = True,
         spatial_regularization_bound: float = 5.0,
         per_mode_regularization: bool = False,
         csm_refinement_iterations: tuple[int, ...] = (),
@@ -74,7 +74,7 @@ class PINQI(torch.nn.Module):
         csm_refinement_cg_iterations: int = 10,
         phase_normalize_inputs: bool = True,
         phase_normalization_shape: tuple[int, int] = (32, 32),
-        initial_cg_iterations: int = 5,
+        initial_cg_iterations: int = 20,
         initial_cg_regularization: float = 1e-2,
         image_cg_iterations: int = 20,
         image_cg_tolerance: float = 1e-5,

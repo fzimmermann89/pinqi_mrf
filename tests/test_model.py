@@ -334,6 +334,7 @@ def test_project_parameters_clamps_to_model_support() -> None:
 def test_pinqi_supports_map_and_image_parameter_priors(monkeypatch: pytest.MonkeyPatch, parameter_prior: str) -> None:
     """PINQI supports both priors with spatial and per-mode regularization starting at 1.0x."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
+    monkeypatch.setattr(torch._dynamo.config, 'disable', True)
     torch.manual_seed(0)
     ranges = ((-0.5, 0.5, 4), (-0.5, 0.5, 4))
     signalmodel = SubspaceLookup(
