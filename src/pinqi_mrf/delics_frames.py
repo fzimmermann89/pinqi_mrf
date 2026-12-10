@@ -217,6 +217,9 @@ class DelicsFramePreparation:
         kernel = cast(torch.Tensor, gram._kernel)
         self.kernel = kernel.reshape(len(basis), *kernel.shape[-2:])
         self.omega = nufft._omega.contiguous()
+        self.omega_x = self.omega[:, 0].reshape(-1).contiguous()
+        self.omega_y = self.omega[:, 1].reshape(-1).contiguous()
+        self.weighted_basis = (basis.conj() * nufft.scale.to(basis.device)).T.contiguous()
         self.plans: dict[tuple[str, int, int], Any] = {}
 
     def close(self) -> None:
@@ -239,11 +242,11 @@ class DelicsFramePreparation:
         n_timepoints, n_coefficients = self.basis.shape
         height, width = self.kernel.shape[-2] // 2, self.kernel.shape[-1] // 2
         batch_size = len(standard_deviation)
-        n_transforms = batch_size * n_coils
+        n_transforms = n_coefficients * batch_size * n_coils
         stream = torch.cuda.current_stream(self.basis.device)
         key = (source, n_transforms, stream.cuda_stream)
         if key not in self.plans:
-            self.plans[key] = cufinufft.Plan(
+            plan = cufinufft.Plan(
                 1,
                 (height, width),
                 n_transforms,
@@ -257,6 +260,8 @@ class DelicsFramePreparation:
                 gpu_method=1,
                 gpu_maxbatchsize=n_transforms,
             )
+            plan.setpts(self.omega_x, self.omega_y)
+            self.plans[key] = plan
         plan = self.plans[key]
         noise = torch.randn(
             (n_timepoints, batch_size, n_coils, self.omega.shape[-1]),
@@ -265,21 +270,12 @@ class DelicsFramePreparation:
         )
         # Complex randn already has unit total variance; do not divide by sqrt(2) again.
         noise.mul_(standard_deviation[None, :, None, None])
-        noise = noise.reshape(n_timepoints, n_transforms, -1)
-        rhs = torch.zeros(
-            (n_coefficients, n_transforms, height, width), device=self.basis.device, dtype=torch.complex64
+        weighted = (self.weighted_basis[:, None, None, :, None] * noise.permute(1, 2, 0, 3)[None]).reshape(
+            n_transforms, -1
         )
-        for start in range(0, n_timepoints, 16):
-            end = min(start + 16, n_timepoints)
-            images = torch.empty(
-                (end - start, n_transforms, height, width), device=self.basis.device, dtype=torch.complex64
-            )
-            for time in range(start, end):
-                plan.setpts(self.omega[time, 0], self.omega[time, 1])
-                plan.execute(noise[time], out=images[time - start])
-            rhs.add_(torch.einsum('tk,tcyx->kcyx', self.basis[start:end].conj() * self.nufft.scale, images))
-            del images
-        return rhs.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
+        out = torch.empty((n_transforms, height, width), device=self.basis.device, dtype=torch.complex64)
+        plan.execute(weighted, out=out)
+        return out.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
 
     @torch.no_grad()
     def __call__(self, batch: DelicsFrameBatch) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
