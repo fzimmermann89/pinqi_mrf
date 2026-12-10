@@ -1,4 +1,12 @@
 model:
+  acquisition:
+    parameter_ranges:
+    - - -1.0
+      - 1.0
+      - 180
+    - - -1.0
+      - 1.0
+      - 110
   pinqi:
     parameter_prior: map
     initial_cg_iterations: 20
