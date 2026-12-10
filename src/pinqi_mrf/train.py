@@ -350,6 +350,7 @@ class BaseModule(pl.LightningModule):
         target_t1 = batch['t1']
         target_t2 = batch['t2']
         mask_scored = parameter_mask(mask, target_t1, target_t2, batch['m0'])
+        has_scored = bool(mask_scored.any())
         spatial_dims = tuple(range(1, mask_scored.ndim))
         target_m0 = torch.where(mask & torch.isfinite(target_parameters[0].abs()), target_parameters[0].abs(), 0.0)
         scales = [
@@ -365,7 +366,9 @@ class BaseModule(pl.LightningModule):
             m0_difference = (prediction_parameters[0].abs() - target_m0) / m0_scale
             inside_error = torch.where(mask_scored, m0_difference.square(), 0.0)
             m0_loss = (inside_error.flatten(1).sum(1) / count).mean()
-            if loss_cfg.relaxation_loss == 'log_l1':
+            if not has_scored:
+                relaxation_losses = [m0_loss.new_tensor(0.0), m0_loss.new_tensor(0.0)]
+            elif loss_cfg.relaxation_loss == 'log_l1':
                 relaxation_losses = [
                     torch.nn.functional.l1_loss(prediction[mask_scored], target[mask_scored])
                     for prediction, target in zip(prediction_parameters[1:], target_parameters[1:], strict=True)
@@ -404,7 +407,7 @@ class BaseModule(pl.LightningModule):
                 for name, item_loss in zip(('m0', 't1', 't2'), component_losses, strict=True):
                     components[name] = item_loss
                 components['outside'] = loss_outside
-        if loss_cfg.l1_weight or loss_cfg.ssim_weight:
+        if has_scored and (loss_cfg.l1_weight or loss_cfg.ssim_weight):
             target_quantitative_parameters = tuple(target[:, None, None] for target in target_parameters[1:])
             prediction_quantitative_parameters = predictions[-1][1:]
             if loss_cfg.l1_weight:
