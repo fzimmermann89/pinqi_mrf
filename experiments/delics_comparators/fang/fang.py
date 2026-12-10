@@ -165,6 +165,7 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
+        self._val_cache: dict[int, torch.Tensor] = {}
 
     @torch.no_grad()
     def features(self, kspace: torch.Tensor) -> torch.Tensor:
@@ -185,22 +186,20 @@ class FangModule(pl.LightningModule):
         """
         if kspace.shape[1] < len(self.basis):
             raise ValueError('K-space has fewer time points than the temporal basis.')
-        features = []
-        for slice_kspace in kspace[:, : len(self.basis)]:
-            (frames,) = self.nufft.H(self.dcf * slice_kspace)
-            coils = einops.einsum(self.basis.conj(), frames, 'time coeff, time coil z y x -> coeff coil z y x')
-            del frames
-            # Sensitivities from the dominant combination of coefficient images.
-            flat = coils.flatten(1)
-            dominant = torch.linalg.eigh(flat @ flat.mH)[1][:, -1]
-            calibration = einops.einsum(dominant.conj(), coils, 'coeff, coeff coil z y x -> coil z y x')
-            csm = mr2.algorithms.csm.inati(calibration, smoothing_width=11, n_iterations=10, extrapolate=True)
-            csm = torch.where(torch.isfinite(csm), csm, 0.0)
-            image = (csm.conj() * coils).sum(1)[:, 0]
-            energy = torch.linalg.vector_norm(image, dim=0, keepdim=True)
-            image = image / energy.clamp_min(torch.finfo(energy.dtype).tiny)
-            features.append(torch.view_as_real(image).movedim(-1, 1).flatten(0, 1))
-        return torch.stack(features)
+        (frames,) = self.nufft.H(self.dcf * kspace[:, : len(self.basis)])
+        coils = einops.einsum(self.basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
+        del frames
+        # Sensitivities from the dominant combination of coefficient images (phase-anchored across batch sizes).
+        flat = coils.flatten(2)
+        dominant = torch.linalg.eigh(flat @ flat.mH)[1][..., -1]
+        dominant = dominant * torch.sgn(dominant[..., :1]).conj()
+        calibration = einops.einsum(dominant.conj(), coils, 'batch coeff, batch coeff coil z y x -> batch coil z y x')
+        csm = mr2.algorithms.csm.inati(calibration, smoothing_width=11, n_iterations=10, extrapolate=True)
+        csm = torch.where(torch.isfinite(csm), csm, 0.0)
+        image = (csm[:, None].conj() * coils).sum(2)[:, :, 0]
+        energy = torch.linalg.vector_norm(image, dim=1, keepdim=True)
+        image = image / energy.clamp_min(torch.finfo(energy.dtype).tiny)
+        return torch.view_as_real(image).movedim(-1, 2).flatten(1, 2)
 
     def forward(self, kspace: torch.Tensor) -> torch.Tensor:
         """Estimate relaxation times from radial k-space.
@@ -214,7 +213,9 @@ class FangModule(pl.LightningModule):
         -------
             Unclipped T1 and T2 maps in seconds with shape `(batch, 2, y, x)`.
         """
-        features = self.features(kspace)
+        return self._predict_from_features(self.features(kspace))
+
+    def _predict_from_features(self, features: torch.Tensor) -> torch.Tensor:
         scaled = torch.cat([network(features) for network in self.networks], dim=1)
         return scaled * scaled.new_tensor(self.hparams.output_scales)[:, None, None]
 
@@ -225,13 +226,12 @@ class FangModule(pl.LightningModule):
         if not self.training or not isinstance(batch, dict) or 'delics' not in batch:
             return batch
         sample = batch['delics']
-        features = []
-        for frames, noise_std in zip(sample.pop('frames'), sample['noise_std'], strict=True):
-            (kspace,) = self.nufft(frames.to(torch.complex64)[None, :, :, None])
-            # Complex standard normal samples have unit total variance.
-            kspace.add_(noise_std * torch.randn_like(kspace))
-            features.append(self.features(kspace))
-        return {'features': torch.cat(features), **{key: sample[key] for key in ('t1', 't2', 'm0', 'mask')}}
+        frames = sample.pop('frames').to(torch.complex64)[:, :, :, None]
+        (kspace,) = self.nufft(frames)
+        del frames
+        # Complex standard normal samples have unit total variance.
+        kspace.add_(mr2.utils.unsqueeze_right(sample['noise_std'], kspace.ndim - 1) * torch.randn_like(kspace))
+        return {'features': self.features(kspace), **{key: sample[key] for key in ('t1', 't2', 'm0', 'mask')}}
 
     def training_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Minimize the masked relative difference on random, randomly flipped patches."""
@@ -279,12 +279,15 @@ class FangModule(pl.LightningModule):
         """Evaluate one map with the unclipped metrics of the PINQI experiment."""
         return evaluate_map(prediction, reference, mask, display_range)
 
-    def validation_step(self, batch: DelicsRadialReferenceBatch, _batch_idx: int) -> None:
+    def validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int) -> None:
         """Log held-out metrics for monitoring; they select neither checkpoint nor hyperparameter."""
         mask = parameter_mask(batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0'])
         batch_size = len(mask)
+        if batch_idx not in self._val_cache:
+            self._val_cache[batch_idx] = self.features(batch['kspace']).cpu()
+        prediction_maps = self._predict_from_features(self._val_cache[batch_idx].to(self.device))
         for name, prediction, display_range in zip(
-            ('t1', 't2'), self(batch['kspace']).unbind(1), ((0, 2), (0, 0.2)), strict=True
+            ('t1', 't2'), prediction_maps.unbind(1), ((0, 2), (0, 0.2)), strict=True
         ):
             result = self.relaxation_metrics(batch[f'reference_{name}'], prediction, mask, display_range)
             self.log_dict(
@@ -295,6 +298,11 @@ class FangModule(pl.LightningModule):
                 },
                 batch_size=batch_size,
             )
+
+    def teardown(self, stage: str) -> None:
+        """Release cached validation features."""
+        self._val_cache.clear()
+        super().teardown(stage)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use Adam with a constant rate for half of the epochs, then a linear decay towards zero."""

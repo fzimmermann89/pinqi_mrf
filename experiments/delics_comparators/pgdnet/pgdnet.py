@@ -143,37 +143,37 @@ class PGDNet(torch.nn.Module):
         return rho[:, None] * self.decoder(t1, t2), (rho, t1, t2)
 
     def forward(
-        self, kspace: torch.Tensor, acquisition: mr2.operators.LinearOperator, *, final_residual: bool = True
+        self,
+        rhs: torch.Tensor,
+        normal_operator: mr2.operators.LinearOperator,
+        *,
+        kspace_norm_sq: torch.Tensor | None = None,
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor]]:
-        """Reconstruct coefficient images and parameter maps.
+        """Reconstruct coefficient images and parameter maps using the normal equations.
 
-        Parameters
-        ----------
-        kspace
-            Measured k-space data.
-        acquisition
-            Multicoil, subspace-compressed acquisition operator mapping coefficient images to k-space.
-        final_residual
-            Include the last stage residual when the loss uses it.
-
-        Returns
-        -------
-            Coefficient images, parameter maps and k-space residuals after each stage.
+        Uses ``H^H (y - H x) = rhs - (H^H H) x`` and returns raw squared k-space errors
+        ``||y||^2 - 2 Re<rhs, x> + Re<x, (H^H H) x>`` when ``kspace_norm_sq`` is given.
         """
         image: torch.Tensor | float = 0.0
-        residual = kspace
+        gradient = rhs
         images: list[torch.Tensor] = []
         parameters: list[ParameterTuple] = []
-        residuals: list[torch.Tensor] = []
-        for stage, step_size in enumerate(self.step_sizes):
-            (gradient,) = acquisition.H(residual)
+        sq_errors: list[torch.Tensor] = []
+        for stage, raw_step_size in enumerate(self.step_sizes):
+            step_size = raw_step_size.clamp(1e-4, 5.0)
             image, parameter = self.proximal(image + step_size * gradient)
             images.append(image)
             parameters.append(parameter)
-            if final_residual or stage + 1 < len(self.step_sizes):
-                residual = kspace - acquisition(image)[0]
-                residuals.append(residual)
-        return images, parameters, residuals
+            if kspace_norm_sq is not None or stage + 1 < len(self.step_sizes):
+                (normal_image,) = normal_operator(image)
+                if kspace_norm_sq is not None:
+                    sq_errors.append(
+                        kspace_norm_sq
+                        - 2.0 * (rhs.conj() * image).real.sum()
+                        + (image.conj() * normal_image).real.sum()
+                    )
+                gradient = rhs - normal_image
+        return images, parameters, sq_errors
 
 
 class PGDNetModule(SupervisedModule):
@@ -289,7 +289,7 @@ class PGDNetModule(SupervisedModule):
             device=self.device,
             generator=torch.Generator(self.device).manual_seed(0),
         )
-        norm = (encoding.H @ encoding).operator_norm(initial_value, dim=None)
+        norm = self.subspace_gram.operator_norm(initial_value, dim=None)  # type: ignore[union-attr]
         self.encoding = (nufft, encoding, float(norm))
 
     @torch.no_grad()
@@ -366,21 +366,44 @@ class PGDNetModule(SupervisedModule):
             Coefficient images, maps and k-space residuals after each stage in these normalized units,
             and the factor that converts the proton density to the units of the reference M0.
         """
-        if self.encoding is None:
+        if self.encoding is None or self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
         _, encoding, norm = self.encoding
-        encoding = (1 / math.sqrt(norm)) * encoding
         kspace = kspace[:, : self.signalmodel.n_timepoints]
         (coil_rhs,) = encoding.H(kspace)
-        sensitivity = mr2.operators.SensitivityOp(self.estimate_initial_csm(coil_rhs)[:, None])
-        magnitude = torch.linalg.vector_norm(sensitivity.H(coil_rhs)[0], dim=1).flatten(start_dim=1)
-        scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
-        images, parameters, residuals = self.pgdnet(
-            kspace / scale[:, None],
-            encoding @ sensitivity,
-            final_residual=final_residual and self.hparams.data_consistency_weight != 0,
+        csm = self.estimate_initial_csm(coil_rhs)
+        return self._forward_from_coil_rhs(
+            coil_rhs,
+            csm,
+            norm=norm,
+            kspace=kspace if (final_residual and self.hparams.data_consistency_weight != 0) else None,
         )
-        return images, parameters, residuals, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
+
+    def _forward_from_coil_rhs(
+        self,
+        coil_rhs: torch.Tensor,
+        csm: torch.Tensor,
+        *,
+        norm: float,
+        kspace: torch.Tensor | None = None,
+    ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor], torch.Tensor]:
+        if self.subspace_gram is None:
+            raise RuntimeError('Acquisition operators have not been initialized.')
+        inv_sqrt_norm = 1.0 / math.sqrt(norm)
+        coil_rhs_scaled = inv_sqrt_norm * coil_rhs
+        sensitivity = mr2.operators.SensitivityOp(csm[:, None])
+        (rhs_unscaled,) = sensitivity.H(coil_rhs_scaled)
+        magnitude = torch.linalg.vector_norm(rhs_unscaled, dim=1).flatten(start_dim=1)
+        scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
+        rhs = rhs_unscaled / scale[:, None]
+        normal_op = (1.0 / norm) * (sensitivity.H @ self.subspace_gram @ sensitivity)
+        kspace_norm_sq = None
+        if kspace is not None:
+            kspace_scaled = kspace / scale[:, None]
+            kspace_norm_sq = (kspace_scaled.conj() * kspace_scaled).real.sum()
+        images, parameters, sq_errors = self.pgdnet(rhs, normal_op, kspace_norm_sq=kspace_norm_sq)
+        dc_losses = [sq / (2 * kspace.numel()) for sq in sq_errors] if kspace is not None else []
+        return images, parameters, dc_losses, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
 
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
         """Return M0 and normalized log-time T1 and T2 of PGD-Net, clamped to the relaxation bounds."""
@@ -404,16 +427,31 @@ class PGDNetModule(SupervisedModule):
         self, kspace: torch.Tensor, *, cache_key: tuple[int, int] | None = None
     ) -> tuple[ParameterTuple, ParameterTuple]:
         """Reconstruct PGD-Net and control parameter maps for the inherited validation."""
-        _ = cache_key
-        return self.reconstruct(kspace), self.cg_control(kspace)
+        if self.encoding is None:
+            raise RuntimeError('Acquisition operators have not been initialized.')
+        _, encoding, norm = self.encoding
+        if cache_key is not None and cache_key in self._val_cache:
+            coil_rhs, csm, *baseline = (tensor.to(self.device) for tensor in self._val_cache[cache_key])
+            baseline_tuple = cast(ParameterTuple, tuple(baseline))
+        else:
+            kspace_t = kspace[:, : self.signalmodel.n_timepoints]
+            (coil_rhs,) = encoding.H(kspace_t)
+            csm = self.estimate_initial_csm(coil_rhs)
+            baseline_tuple = self.cg_control(kspace)
+            if cache_key is not None:
+                self._val_cache[cache_key] = tuple(t.detach().cpu() for t in (coil_rhs, csm, *baseline_tuple))
+        _, parameters, _, m0_scale = self._forward_from_coil_rhs(coil_rhs, csm, norm=norm, kspace=None)
+        rho, t1, t2 = parameters[-1]
+        prediction = (rho * m0_scale, *self.parameter_transform.physical_to_normalized(t1, t2))
+        return prediction, baseline_tuple
 
     def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor | None:  # type: ignore[override]
         """Compute Eq. 5 of the paper: map errors of the last stage and k-space errors of all stages."""
         reference = cast(BatchType, batch['delics'])
-        _, parameters, residuals, m0_scale = self(batch['delics_kspace'])
+        _, parameters, dc_losses, m0_scale = self(batch['delics_kspace'])
         data_consistency = (
-            sum(torch.view_as_real(residual).square().mean() for residual in residuals)
-            if self.hparams.data_consistency_weight
+            sum(dc_losses)
+            if (self.hparams.data_consistency_weight and dc_losses)
             else m0_scale.new_zeros(())
         )
         mask = self._parameter_mask(reference['mask'].bool(), reference['t1'], reference['t2'], reference['m0'])
@@ -430,12 +468,17 @@ class PGDNetModule(SupervisedModule):
         }
         loss = sum(weight * value for weight, value in zip(self.hparams.map_loss_weights, losses.values(), strict=True))
         loss = loss + self.hparams.data_consistency_weight * data_consistency
+        if not torch.isfinite(loss):
+            raise RuntimeError('Non-finite PGD-Net training loss.')
         self.log_dict(
             {
                 'train/loss': loss,
                 'train/data_consistency': data_consistency,
                 **{f'train/loss_{name}': value for name, value in losses.items()},
-                **{f'parameter/step_size_{i}': value for i, value in enumerate(self.pgdnet.step_sizes)},
+                **{
+                    f'parameter/step_size_{i}': value.clamp(1e-4, 5.0)
+                    for i, value in enumerate(self.pgdnet.step_sizes)
+                },
             },
             on_epoch=True,
             batch_size=len(mask),

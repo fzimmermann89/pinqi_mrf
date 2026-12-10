@@ -14,9 +14,12 @@ Eq. 4, for `T = 5` stages starting at `x = 0`:
     m = (T1, T2, ρ) = G(g)        encoder shared by all stages
     x = ρ · Bloch(T1, T2)         frozen, pretrained fingerprint decoder
 
-- `H` is applied explicitly: ten-coefficient PCA subspace expansion, eight coil sensitivities and a
-  forward NUFFT at the DELICS radial coordinates (`mr2.operators.NonUniformFastFourierOp`); `Hᴴ` is its
-  adjoint. No Toeplitz operator, density compensation, line search or CG is used by PGD-Net.
+- Data synthesis and the initial adjoint `Hᴴ y` use the explicit radial NUFFT
+  (`mr2.operators.NonUniformFastFourierOp`), while the unrolled gradient updates
+  `Hᴴ(y − H x) = Hᴴ y − (Hᴴ H) x` and k-space data-consistency residual
+  `‖y − H x‖² = ‖y‖² − 2 Re⟨Hᴴ y, x⟩ + Re⟨x, Hᴴ H x⟩` use the algebraically equivalent MR2
+  subspace Toeplitz Gram operator (`~9.4e-5` gradient / `~3.8e-7` DC relative error, ~300x faster,
+  matching the operator class used by PINQI). No density compensation, line search or CG is used.
 - Eq. 5: `Σ_j β_j MSE(m_j, m_j^(T)) + λ Σ_t MSE(y, H x^(t))`, `β = [1, 0.3, 0.6]` for T1, T2, ρ and
   `λ = 1e-3`. The second term is the mean squared k-space residual of every stage.
 - Adam, learning rate `1e-3` for encoder and step sizes alike, batch size one, 500 epochs, no schedule,

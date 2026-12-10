@@ -7,6 +7,7 @@ taken from the unlicensed author repository. See ``README.md`` for the
 published behavior and every adaptation.
 """
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ import torch
 
 from pinqi_mrf.acquisition import RADIAL_GOLDEN_ANGLE, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
+from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.metrics import evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -67,12 +70,18 @@ class SubspaceMoDL(torch.nn.Module):
         layers: list[torch.nn.Module] = []
         for index in range(n_layers):
             # Table I: 3x3 convolutions without bias, each followed by batch normalization.
+            # Low momentum avoids running-stats jitter when the shared denoiser runs K=10 times per step at bs=1.
             layers.append(torch.nn.Conv2d(channels[index], channels[index + 1], 3, padding=1, bias=False))
-            layers.append(torch.nn.BatchNorm2d(channels[index + 1]))
+            layers.append(torch.nn.BatchNorm2d(channels[index + 1], momentum=0.01))
             if index < n_layers - 1:
                 layers.append(torch.nn.ReLU())
         self.noise_estimator = torch.nn.Sequential(*layers)
-        self.regularization_weight = torch.nn.Parameter(torch.tensor(lambda_initial))
+        self.regularization_weight_raw = torch.nn.Parameter(torch.tensor(math.log(math.expm1(lambda_initial))))
+
+    @property
+    def regularization_weight(self) -> torch.Tensor:
+        """Strictly positive regularization weight via softplus (keeps non-zero gradient near 0)."""
+        return torch.nn.functional.softplus(self.regularization_weight_raw)
 
     def denoise(self, image: torch.Tensor) -> torch.Tensor:
         """Apply ``D_w`` to complex images of shape ``(batch, coeff, 1, 1, y, x)``."""
@@ -104,9 +113,10 @@ class SubspaceMoDL(torch.nn.Module):
             max_iterations=self.cg_iterations,
             tolerance=self.cg_tolerance,
         )
+        weight = self.regularization_weight
         image = adjoint
         for _ in range(self.n_iterations):
-            (image,) = solver(self.regularization_weight, self.denoise(image), adjoint)
+            (image,) = solver(weight, self.denoise(image), adjoint)
         return image
 
 
@@ -204,6 +214,7 @@ class MoDLModule(pl.LightningModule):
         self.operators: dict[str, mr2.operators.LinearOperator] = {}
         self.basis: torch.Tensor | None = None
         self.encoding_scale: torch.Tensor | None = None
+        self._val_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def setup_acquisition(self) -> None:
         """Create the radial encoding on the active device and normalize its Gram operator to unit norm.
@@ -227,20 +238,24 @@ class MoDLModule(pl.LightningModule):
         mixing = mr2.operators.EinsumOp(
             self.basis, 'time coeff, batch coeff coil one time readout -> batch time coil one readout'
         )
-        # Echo-wise NUFFT of time frames, used to simulate training data only.
+        # Echo-wise NUFFT of time frames, used to simulate training data and build the exact Toeplitz Gram.
         frame_fourier = mr2.operators.NonUniformFastFourierOp(
             direction=(-2, -1),
             recon_matrix=matrix,
             encoding_matrix=matrix,
             traj=create_radial_trajectory(self.hparams.n_timepoints, n_readout).trajectory.to(self.device),
         )
-        self.operators = {'encoding': mixing @ fourier, 'frame_fourier': frame_fourier}
+        subspace_gram = frame_fourier.toeplitz(weight=None, subspace=self.signalmodel.pca, subspace_dim=1)
+        self.operators = {
+            'encoding': mixing @ fourier,
+            'frame_fourier': frame_fourier,
+            'subspace_gram': subspace_gram,
+        }
         generator = torch.Generator(device=self.device).manual_seed(42)
         start = torch.randn(
             1, self.basis.shape[1], 1, 1, size, size, dtype=torch.complex64, device=self.device, generator=generator
         )
-        normal = self.operators['encoding'].H @ self.operators['encoding']
-        self.encoding_scale = normal.operator_norm(start, dim=None).amax().real
+        self.encoding_scale = subspace_gram.operator_norm(start, dim=None).amax().real
 
     def on_fit_start(self) -> None:
         """Create the encoding and load optional initial weights."""
@@ -251,6 +266,10 @@ class MoDLModule(pl.LightningModule):
             self.modl.load_state_dict(
                 {name.removeprefix('modl.'): value for name, value in state.items() if name.startswith('modl.')}
             )
+        self.setup_acquisition()
+
+    def on_validation_start(self) -> None:
+        """Ensure acquisition operators exist before sanity check or validation."""
         self.setup_acquisition()
 
     @torch.no_grad()
@@ -289,11 +308,16 @@ class MoDLModule(pl.LightningModule):
         (coil_adjoint,) = encoding.H(kspace[:, : self.hparams.n_timepoints].squeeze(-2))
         if csm is None:
             csm = self.estimate_csm(coil_adjoint)
+        return self._reconstruct_coefficients(coil_adjoint, csm), csm
+
+    def _reconstruct_coefficients(self, coil_adjoint: torch.Tensor, csm: torch.Tensor) -> torch.Tensor:
+        if self.encoding_scale is None:
+            raise RuntimeError('Call setup_acquisition first.')
         sensitivity = mr2.operators.SensitivityOp(csm[:, None])
         (adjoint,) = sensitivity.H(coil_adjoint)
         scale = self.encoding_scale.reciprocal()
-        normal_operator = scale * (sensitivity.H @ encoding.H @ encoding @ sensitivity)
-        return self.modl(adjoint * scale, normal_operator), csm
+        normal_operator = scale * (sensitivity.H @ self.operators['subspace_gram'] @ sensitivity)
+        return self.modl(adjoint * scale, normal_operator)
 
     @torch.no_grad()
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
@@ -326,6 +350,33 @@ class MoDLModule(pl.LightningModule):
         self.log('train/loss', loss, on_epoch=True, prog_bar=True, batch_size=len(target))
         self.log('train/lambda', self.modl.regularization_weight.detach())
         return loss
+
+    @torch.no_grad()
+    def validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int) -> None:
+        """Log held-out T1/T2 metrics for monitoring; caches fixed adjoint and CSM on CPU."""
+        if batch_idx not in self._val_cache:
+            (coil_adjoint,) = self.operators['encoding'].H(batch['kspace'][:, : self.hparams.n_timepoints].squeeze(-2))
+            csm = self.estimate_csm(coil_adjoint)
+            self._val_cache[batch_idx] = (coil_adjoint.cpu(), csm.cpu())
+        coil_adjoint, csm = (tensor.to(self.device) for tensor in self._val_cache[batch_idx])
+        images = self._reconstruct_coefficients(coil_adjoint, csm)
+        _m0, t1_norm, t2_norm = self.dictionary_match(images.swapaxes(0, 1))
+        t1, t2 = self.parameter_transform.normalized_to_physical(t1_norm, t2_norm)
+        mask = parameter_mask(batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0'])
+        batch_size = len(mask)
+        for name, prediction, display_range in zip(
+            ('t1', 't2'), (t1.squeeze(1, 2), t2.squeeze(1, 2)), ((0, 2), (0, 0.2)), strict=True
+        ):
+            result = evaluate_map(prediction, batch[f'reference_{name}'], mask, display_range)
+            self.log_dict(
+                {f'val/mae_{name}': result.mae, f'val/ssim_{name}': result.ssim, f'val/hfen_{name}': result.hfen},
+                batch_size=batch_size,
+            )
+
+    def teardown(self, stage: str) -> None:
+        """Release cached validation inputs."""
+        self._val_cache.clear()
+        super().teardown(stage)
 
     def configure_optimizers(self) -> torch.optim.Optimizer:
         """Use Adam for the CNN and the regularization weight."""

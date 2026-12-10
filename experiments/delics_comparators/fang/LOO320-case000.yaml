@@ -2,7 +2,7 @@
 # The data section equals that of experiments/delics/folds/case000.yaml.
 data:
   brainweb_loss_weight: 0.0
-  delics_batch_size: 8
+  delics_batch_size: 2
   folder: data/delics/radial
   frame_coils: 8
   frame_folder: data/delics/frames
@@ -11,7 +11,7 @@ data:
   - 0.01
   frame_timepoints: 320
   n_coils: 8
-  num_workers: 2
+  num_workers: 4
   size: 256
   train_case_ids:
   - case001
@@ -23,6 +23,10 @@ data:
   - case007
   - case008
   - case009
+  - case100
+  - case101
+  - case200
+  - case201
   val_batch_size: 1
   val_case_ids:
   - case000
@@ -49,11 +53,11 @@ model:
   - - -1.0
     - 1.0
     - 220
-  # Fang et al.: Adam, 2e-4, patches of 64x64, batches of 32 (8 slices x 4 patches).
+  # Fang et al.: Adam, 2e-4, patches of 64x64, batches of 32 (2 slices x 16 patches -> 4x less frame I/O).
   lr: 0.0002
   n_features: 64
   patch_size: 64
-  patches_per_slice: 4
+  patches_per_slice: 16
   output_scales:
   - 5.0
   - 0.5
@@ -62,9 +66,10 @@ trainer:
   accelerator: gpu
   devices: 1
   precision: 32-true
-  # 200 epochs at the initial rate, 200 with linear decay.
-  max_epochs: 400
-  check_val_every_n_epoch: 10
+  # 50 epochs at the initial rate, 50 with linear decay (same ~20k updates at batch 32 patches).
+  max_epochs: 100
+  check_val_every_n_epoch: 5
+  gradient_clip_val: 1.0
   num_sanity_val_steps: 1
   log_every_n_steps: 10
   default_root_dir: checkpoints/Fang320-case000

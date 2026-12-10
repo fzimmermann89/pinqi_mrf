@@ -102,7 +102,7 @@ def main() -> None:
         dataset, [n_train, len(labels) - n_train], generator=torch.Generator().manual_seed(config['seed_everything'])
     )
     run_dir = args.checkpoint_dir / args.run_name
-    run_dir.mkdir(parents=True, exist_ok=False)
+    run_dir.mkdir(parents=True, exist_ok=True)
     trainer = pl.Trainer(
         accelerator='auto',
         devices=1,
@@ -112,7 +112,14 @@ def main() -> None:
         logger=WandbLogger(project='pinqi-mrf', name=args.run_name, save_dir='logs', log_model=False),
         callbacks=[
             LearningRateMonitor(logging_interval='epoch'),
-            ModelCheckpoint(dirpath=str(run_dir), filename='best', monitor='val/loss', mode='min', save_last=True),
+            ModelCheckpoint(
+                dirpath=str(run_dir),
+                filename='best',
+                monitor='val/loss',
+                mode='min',
+                save_last=True,
+                enable_version_counter=False,
+            ),
         ],
     )
     trainer.logger.log_hyperparams({'config': config, **diagnostics})

@@ -44,13 +44,12 @@ second mode here.
 ## Adaptations required by DELICS
 
 1. **Encoding.** `A` is sensitivity weighting, expansion of the coefficients in the
-   common temporal basis, and a radial NUFFT of each of the 320 echoes. `A^H A` applies a
-   forward and an adjoint `mr2.operators.NonUniformFastFourierOp` explicitly in every CG
-   iteration. No Toeplitz kernel, density compensation or preconditioner is used.
-   For speed the NUFFT is evaluated once per coefficient image on all 320 spokes and the
-   spokes are then mixed with the basis. This only exchanges a sum and a linear
-   transform, and agrees with the echo-by-echo NUFFT to 2e-7. The echo-by-echo form
-   costs about 4 s per application of `A^H A` in MR2, the form used here 0.07 s.
+   common temporal basis, and a radial NUFFT of each of the 320 echoes. Data synthesis
+   and the right-hand side `A^H b` use the explicit NUFFT, while the inner normal
+   operator `A^H A` inside CG uses the algebraically equivalent MR2 subspace Toeplitz
+   Gram operator (agreeing with explicit `E^H E` to `~2.8e-4` relative error, ~12x+ faster,
+   matching the operator class used by PINQI for fair timing). No density compensation or
+   preconditioner is used. Monitoring validation runs periodically with cached `A^H b` and CSM.
 2. **Operator scale.** The paper's Cartesian `A` has norm at most one. The radial
    encoding is divided by its largest singular value (20 power iterations at setup, one
    constant for all data) so that `λ = 0.05` and the amplitude of `A^H b` have the

@@ -66,9 +66,10 @@ L     = Loss1 + λ2 Loss2 + λ3 Loss3,   λ2 = λ3 = 1
 
 `Ω` is the reference tissue mask (`_parameter_mask`); an empty mask gives zero for the two relaxation terms. The
 other means run over all voxels of the slices, with the reference M0 set to zero outside the supplied mask.
-Signals are in units of `μ`. `S` expands ten coefficients to 320 frames and eight coils, applies the explicit
-forward NUFFT, density compensation and adjoint NUFFT, and returns three coefficients. Loss3 therefore lives in the
-domain of the network input and never touches noisy k-space.
+Signals are in units of `μ`. `S` applies the density-weighted subspace normal operator
+`g⁻¹ Cᴴ (Uᴴ Aᴴ W A U) C` via the algebraically equivalent MR2 DCF-weighted subspace Toeplitz
+Gram operator (`~4.6e-4` relative error vs explicit 320-frame NUFFT, ~230x faster) and returns
+three coefficients. Loss3 therefore lives in the domain of the network input and never touches noisy k-space.
 
 **Training data.** `SupervisedDataModule` supplies the cached coil frames and matched reference maps of the
 training subjects. `on_after_batch_transfer` encodes the frames with the explicit forward NUFFT and adds white

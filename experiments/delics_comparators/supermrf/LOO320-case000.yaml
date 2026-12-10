@@ -9,7 +9,7 @@ data:
   - 0.01
   frame_timepoints: 320
   n_coils: 8
-  num_workers: 2
+  num_workers: 4
   size: 256
   train_case_ids:
   - case001
@@ -21,6 +21,10 @@ data:
   - case007
   - case008
   - case009
+  - case100
+  - case101
+  - case200
+  - case201
   val_batch_size: 1
   # Monitoring only: no checkpoint or hyperparameter is selected on this subject.
   val_case_ids:
@@ -66,5 +70,7 @@ trainer:
   devices: 1
   log_every_n_steps: 10
   max_epochs: 100
+  check_val_every_n_epoch: 5
+  gradient_clip_val: 1.0
   num_sanity_val_steps: 1
   precision: 32-true
