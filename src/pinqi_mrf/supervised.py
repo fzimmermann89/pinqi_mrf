@@ -447,7 +447,7 @@ class SupervisedDataModule(DataModule):
                 batch_size=self.delics_batch_size,
                 shuffle=True,
                 num_workers=self.num_workers,
-                pin_memory=True,
+                pin_memory=False,
                 drop_last=False,
             )
         }
