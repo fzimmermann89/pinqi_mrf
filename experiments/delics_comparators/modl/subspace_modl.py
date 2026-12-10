@@ -8,8 +8,9 @@ published behavior and every adaptation.
 """
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import einops
 import lightning.pytorch as pl
@@ -43,6 +44,8 @@ class SubspaceMoDL(torch.nn.Module):
         lambda_initial: float = 0.05,
         cg_iterations: int = 10,
         cg_tolerance: float = 1e-5,
+        denoiser: Literal['cnn', 'unet'] = 'cnn',
+        unet_features: Sequence[int] = (48, 64, 96, 128),
     ) -> None:
         """Initialize the shared denoiser and the shared regularization weight.
 
@@ -53,30 +56,46 @@ class SubspaceMoDL(torch.nn.Module):
         n_iterations
             Number of denoiser and data-consistency alternations ``K``.
         n_layers
-            Layers ``N`` of the noise estimator ``N_w``.
+            Layers ``N`` of the noise estimator ``N_w`` (used when ``denoiser='cnn'``).
         n_filters
-            Filters of each hidden layer.
+            Filters of each hidden layer (used when ``denoiser='cnn'``).
         lambda_initial
             Initial regularization weight for a normal operator of unit norm.
         cg_iterations
             Maximum CG iterations of each data-consistency solve and of its backward solve.
         cg_tolerance
             CG residual tolerance relative to the norm of the right-hand side.
+        denoiser
+            ``'cnn'`` for the published 5-layer MoDL residual CNN across all coefficients,
+            or ``'unet'`` for the per-coefficient PINQI image-space U-Net.
+        unet_features
+            Channel widths per scale of ``mr2.nn.nets.UNet`` when ``denoiser='unet'``.
         """
         super().__init__()
         self.n_iterations = n_iterations
         self.cg_iterations = cg_iterations
         self.cg_tolerance = cg_tolerance
-        channels = [n_channels, *([n_filters] * (n_layers - 1)), n_channels]
-        layers: list[torch.nn.Module] = []
-        for index in range(n_layers):
-            # Table I: 3x3 convolutions without bias, each followed by batch normalization.
-            # Low momentum avoids running-stats jitter when the shared denoiser runs K=10 times per step at bs=1.
-            layers.append(torch.nn.Conv2d(channels[index], channels[index + 1], 3, padding=1, bias=False))
-            layers.append(torch.nn.BatchNorm2d(channels[index + 1], momentum=0.01))
-            if index < n_layers - 1:
-                layers.append(torch.nn.ReLU())
-        self.noise_estimator = torch.nn.Sequential(*layers)
+        self.denoiser = denoiser
+        if denoiser == 'unet':
+            self.noise_estimator: torch.nn.Module = mr2.nn.nets.UNet(
+                n_dim=2,
+                n_channels_in=2,
+                n_channels_out=2,
+                attention_depths=(),
+                n_features=tuple(unet_features),
+                cond_dim=0,
+            )
+        else:
+            channels = [n_channels, *([n_filters] * (n_layers - 1)), n_channels]
+            layers: list[torch.nn.Module] = []
+            for index in range(n_layers):
+                # Table I: 3x3 convolutions without bias, each followed by batch normalization.
+                # Low momentum avoids running-stats jitter when the shared denoiser runs K=10 times per step at bs=1.
+                layers.append(torch.nn.Conv2d(channels[index], channels[index + 1], 3, padding=1, bias=False))
+                layers.append(torch.nn.BatchNorm2d(channels[index + 1], momentum=0.01))
+                if index < n_layers - 1:
+                    layers.append(torch.nn.ReLU())
+            self.noise_estimator = torch.nn.Sequential(*layers)
         self.regularization_weight_raw = torch.nn.Parameter(torch.tensor(math.log(math.expm1(lambda_initial))))
 
     @property
@@ -86,6 +105,18 @@ class SubspaceMoDL(torch.nn.Module):
 
     def denoise(self, image: torch.Tensor) -> torch.Tensor:
         """Apply ``D_w`` to complex images of shape ``(batch, coeff, 1, 1, y, x)``."""
+        if self.denoiser == 'unet':
+            batch = image.shape[0]
+            channels = einops.rearrange(
+                torch.view_as_real(image), 'batch coeff 1 1 y x complex -> (batch coeff) complex y x'
+            )
+            with torch.autocast(device_type=image.device.type, dtype=torch.bfloat16):
+                residual = self.noise_estimator(channels.contiguous())
+            channels = channels + residual.float()
+            channels = einops.rearrange(
+                channels, '(batch coeff) complex y x -> batch coeff 1 1 y x complex', batch=batch
+            )
+            return torch.view_as_complex(channels.contiguous())
         channels = einops.rearrange(
             torch.view_as_real(image), 'batch coeff 1 1 y x complex -> batch (coeff complex) y x'
         )
@@ -152,6 +183,8 @@ class MoDLModule(pl.LightningModule):
         csm_estimation_smoothing_width: int = 11,  # noqa: ARG002
         nonlinear_solver_batch_size: int = 2048,
         use_toeplitz: bool = True,  # noqa: ARG002
+        denoiser: Literal['cnn', 'unet'] = 'cnn',
+        unet_features: tuple[int, ...] = (48, 64, 96, 128),
     ) -> None:
         """Initialize the network, the temporal basis and the matching dictionary.
 
@@ -210,7 +243,15 @@ class MoDLModule(pl.LightningModule):
             self.signalmodel, parameter_ranges, nonlinear_solver_batch_size
         ).dictionary_match
         self.modl = SubspaceMoDL(
-            2 * n_subspace_coefficients, n_iterations, n_layers, n_filters, lambda_initial, cg_iterations, cg_tolerance
+            2 * n_subspace_coefficients,
+            n_iterations,
+            n_layers,
+            n_filters,
+            lambda_initial,
+            cg_iterations,
+            cg_tolerance,
+            denoiser=denoiser,
+            unet_features=unet_features,
         )
         # Device-bound operators, kept outside the module tree and hence outside checkpoints.
         self.operators: dict[str, mr2.operators.LinearOperator] = {}
