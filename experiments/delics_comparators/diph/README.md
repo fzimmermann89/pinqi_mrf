@@ -114,7 +114,7 @@ The inherited `SupervisedModule`/`DelicsFramePreparation` path is not used.
 
 - Canonical snapshot source on `PYTHONPATH` (`pinqi_mrf` with `BaseModule`, `DelicsRadialDataset`), the author
   checkout, and this folder's parent.
-- Frame cache `<frames>/<case>-t352-c8.h5` from `experiments/delics/preparation/prepare.py` for all ten subjects; its
+- Frame cache `<frames>/<case>-t352-c8.h5` from `experiments/delics/preparation/prepare.py` for all 14 subjects; its
   `frames`, `t1` and `t2` are read.
 - Radial cache `<radial>/delics_radial_<case>.h5` (k-space, masks, reference maps) for evaluation.
 - `dictionary-two.mat` as in the PINQI fold configurations.
@@ -128,7 +128,7 @@ cd $REPO/experiments/delics_comparators/diph
 
 # 1. Once for all folds: synthesized reference coefficient images of every subject. No network is built.
 python -m diph.prepare --config LOO320-case000.yaml --frame-folder $FRAMES --output $TARGETS \
-    --case-ids case000 case001 case002 case003 case004 case005 case006 case007 case008 case009
+    --case-ids case000 case001 case002 case003 case004 case005 case006 case007 case008 case009 case100 case101 case200 case201
 
 # 2. Per fold: train the prior on 13 subjects. Other folds override the two case lists and output folders.
 python -m diph.train fit -c LOO320-case000.yaml --data.folder $TARGETS --trainer.default_root_dir runs/DIPH320-case000

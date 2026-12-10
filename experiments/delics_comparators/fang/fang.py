@@ -311,6 +311,7 @@ class FangModule(pl.LightningModule):
         self._val_cache.clear()
         if self._frame_prep is not None:
             self._frame_prep.close()
+            self._frame_prep = None
         super().teardown(stage)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:

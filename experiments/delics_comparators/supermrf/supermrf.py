@@ -5,6 +5,7 @@ See ``README.md`` in this directory for provenance, adaptations and open ambigui
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, cast
 
 import einops
@@ -83,6 +84,18 @@ def smooth_phase(image: torch.Tensor, width: int = 11) -> torch.Tensor:
     return torch.where(magnitude > 0, smooth / magnitude.clamp_min(1e-30), 1.0)
 
 
+@dataclass
+class _SuperMRFEncoding:
+    """Device-bound radial encoding state kept outside ``state_dict``."""
+
+    nufft: mr2.operators.NonUniformFastFourierOp
+    dcf: torch.Tensor
+    dcf_weight: torch.Tensor
+    basis: torch.Tensor
+    gain: torch.Tensor
+    subspace_gram_dcf: mr2.operators.LinearOperator | None
+
+
 class SuperMRFModule(BaseModule):
     r"""Train and apply SuperMRF on radial multicoil DELICS data.
 
@@ -158,12 +171,7 @@ class SuperMRFModule(BaseModule):
         self.net = SuperMRFNet(2 * n_input_coefficients, 4, n_features)
         # Normalization of T1 (s), T2 (s) and |M0|, set from training references and stored in the checkpoint.
         self.register_buffer('scales', torch.full((3,), torch.nan))
-        self._nufft: mr2.operators.NonUniformFastFourierOp | None = None
-        self._dcf: torch.Tensor | None = None
-        self._dcf_weight: torch.Tensor | None = None
-        self._basis: torch.Tensor | None = None
-        self._gain: torch.Tensor | None = None
-        self._subspace_gram_dcf: mr2.operators.LinearOperator | None = None
+        self._encoding: _SuperMRFEncoding | None = None
         self._frame_prep: DelicsFramePreparation | None = None
         self._fingerprints: torch.Tensor | None = None
 
@@ -193,10 +201,10 @@ class SuperMRFModule(BaseModule):
     def on_validation_start(self) -> None:
         """Skip Toeplitz operator setup during validation."""
 
-    def _ensure_encoding(self) -> None:
-        """Initialize explicit NUFFT, DCF, basis, adjoint gain and optional Toeplitz Gram on the active device."""
-        if self._dcf is not None and self._dcf.device == self.device:
-            return
+    def encoding(self) -> _SuperMRFEncoding:
+        """Return explicit NUFFT, DCF, basis, adjoint gain and optional Toeplitz Gram on the active device."""
+        if self._encoding is not None and self._encoding.dcf.device == self.device:
+            return self._encoding
         acquisition = self.acquisition.to(self.device)
         nufft = mr2.operators.NonUniformFastFourierOp(
             direction=(-2, -1),
@@ -223,26 +231,23 @@ class SuperMRFModule(BaseModule):
         with torch.no_grad():
             (response,) = nufft.H(nufft(smooth.expand(len(basis), 1, 1, -1, -1))[0] * dcf)
             gain = (smooth * response.mean(0)).real.sum() / smooth.real.square().sum()
-        self._nufft = nufft
-        self._dcf = dcf
-        self._dcf_weight = dcf.expand_as(acquisition.dcf.data)
-        self._basis = basis
-        self._gain = gain
-        self._subspace_gram_dcf = (
-            nufft.toeplitz(weight=self._dcf_weight, subspace=self.signalmodel.pca, subspace_dim=1)
+        dcf_weight = dcf.expand_as(acquisition.dcf.data)
+        subspace_gram_dcf = (
+            nufft.toeplitz(weight=dcf_weight, subspace=self.signalmodel.pca, subspace_dim=1)
             if self.hparams.use_toeplitz
             else None
         )
+        self._encoding = _SuperMRFEncoding(nufft, dcf, dcf_weight, basis, gain, subspace_gram_dcf)
         self._frame_prep = None
+        return self._encoding
 
     def adjoint(self, kspace: torch.Tensor) -> torch.Tensor:
         """Apply the density-compensated adjoint NUFFT and project onto the temporal basis."""
-        self._ensure_encoding()
-        assert self._nufft is not None and self._dcf is not None and self._basis is not None and self._gain is not None
-        (frames,) = self._nufft.H(kspace[:, : len(self._basis)] * self._dcf)
+        enc = self.encoding()
+        (frames,) = enc.nufft.H(kspace[:, : len(enc.basis)] * enc.dcf)
         return (
-            einops.einsum(self._basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
-            / self._gain
+            einops.einsum(enc.basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
+            / enc.gain
         )
 
     def combine(self, coil_images: torch.Tensor, csm: torch.Tensor) -> torch.Tensor:
@@ -252,17 +257,16 @@ class SuperMRFModule(BaseModule):
 
     def sample(self, signal: torch.Tensor, csm: torch.Tensor) -> torch.Tensor:
         """Apply radial sampling and the adjoint reconstruction of the network input to clean coefficients."""
-        self._ensure_encoding()
-        assert self._nufft is not None and self._basis is not None and self._gain is not None
-        if self._subspace_gram_dcf is not None:
+        enc = self.encoding()
+        if enc.subspace_gram_dcf is not None:
             coil_signal = csm[:, None] * signal[:, :, None, None]
-            (aliased_coils,) = self._subspace_gram_dcf(coil_signal)
+            (aliased_coils,) = enc.subspace_gram_dcf(coil_signal)
             return (csm[:, None].conj() * aliased_coils[:, : self.hparams.n_input_coefficients]).sum(2)[
                 :, :, 0
-            ] / self._gain
+            ] / enc.gain
         coil_signal = csm[:, None] * signal[:, :, None, None] * self.scales[2]
-        frames = einops.einsum(self._basis, coil_signal, 'time coeff, batch coeff coil z y x -> batch time coil z y x')
-        (kspace,) = self._nufft(frames)
+        frames = einops.einsum(enc.basis, coil_signal, 'time coeff, batch coeff coil z y x -> batch time coil z y x')
+        (kspace,) = enc.nufft(frames)
         return self.combine(self.adjoint(kspace), csm)
 
     def estimate_maps(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -342,15 +346,14 @@ class SuperMRFModule(BaseModule):
         _ = dataloader_idx
         if self.training and isinstance(batch, dict) and 'frames' in batch.get('delics', {}):
             sample = batch['delics']
-            self._ensure_encoding()
-            assert self._nufft is not None and self._basis is not None and self._gain is not None
+            enc = self.encoding()
             if self.hparams.use_toeplitz:
                 if self._frame_prep is None:
-                    self._frame_prep = DelicsFramePreparation(self._nufft, self._basis, weight=self._dcf_weight)
+                    self._frame_prep = DelicsFramePreparation(enc.nufft, enc.basis, weight=enc.dcf_weight)
                 rhs, _ = self._frame_prep(sample, augment=False)
-                sample['coil_images'] = rhs / self._gain
+                sample['coil_images'] = rhs / enc.gain
             else:
-                (kspace,) = self._nufft(sample.pop('frames').to(torch.complex64)[:, :, :, None])
+                (kspace,) = enc.nufft(sample.pop('frames').to(torch.complex64)[:, :, :, None])
                 sample['kspace'] = kspace + sample['noise_std'].reshape(-1, 1, 1, 1, 1, 1) * torch.randn_like(kspace)
         return batch
 

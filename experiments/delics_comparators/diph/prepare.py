@@ -33,7 +33,7 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
     output
         Destination with ``coefficients`` (slice, coefficient, y, x), ``slice_index`` and ``basis``.
     """
-    encoding = RadialSubspaceEncoding(module)
+    encoding = RadialSubspaceEncoding(module, use_toeplitz=False)
     basis = temporal_basis(module)
     # One spoke per frame: the radial samples from which the evaluation inputs are derived.
     frame_nufft = mr2.operators.NonUniformFastFourierOp(
@@ -90,7 +90,7 @@ def main() -> None:
     arguments = parser.parse_args()
     config = yaml.safe_load(arguments.config.read_text())['model']
     # Only the canonical acquisition and dictionary arguments; no diffusion network is built.
-    module = BaseModule(acquisition=config['acquisition'], pinqi=config.get('pinqi', {}))
+    module = BaseModule(acquisition=config['acquisition'], pinqi=config.get('pinqi', {}), csm=config.get('csm', {}))
     module = module.to(arguments.device)
     arguments.output.mkdir(parents=True, exist_ok=True)
     for case in arguments.case_ids:
