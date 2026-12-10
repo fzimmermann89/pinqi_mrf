@@ -49,16 +49,17 @@ def temporal_basis(module: BaseModule) -> torch.Tensor:
 
 
 class RadialSubspaceEncoding:
-    """Explicit radial subspace encoding with a density-weighted adjoint.
+    """Radial subspace encoding with a density-weighted adjoint and optional Toeplitz Gram.
 
     As in the released ``NUFFT_Pytorch``, every coefficient image is transformed to all
     samples of the acquisition and the temporal basis is applied in k-space; the adjoint
-    multiplies the data by the density compensation first. No Gram kernel is formed.
+    multiplies the data by the density compensation first. When ``use_toeplitz=True``, a
+    density-weighted subspace Toeplitz Gram accelerates CG normal-equation products.
     Coil images have dimensions batch, coefficient, coil, 1, y, x and k-space has
     dimensions batch, coil, 1, time, readout.
     """
 
-    def __init__(self, module: BaseModule, *, use_toeplitz: bool = False) -> None:
+    def __init__(self, module: BaseModule, *, use_toeplitz: bool = True) -> None:
         """Collect all spokes of the DELICS trajectory in one non-uniform transform."""
         acquisition = module.acquisition.to(module.device)
         trajectory = acquisition.trajectory
@@ -84,9 +85,7 @@ class RadialSubspaceEncoding:
                 encoding_matrix=module.matrix_size,
                 traj=trajectory,
             )
-            self.weighted_gram = frame_nufft.toeplitz(
-                weight=self.dcf.to(module.device), subspace=module.signalmodel.pca, subspace_dim=1
-            )
+            self.weighted_gram = frame_nufft.toeplitz(weight=self.dcf, subspace=module.signalmodel.pca, subspace_dim=1)
 
     def forward(self, coil_images: torch.Tensor) -> torch.Tensor:
         """Sample coil coefficient images on the spoke of each echo."""
@@ -106,7 +105,7 @@ class DiphModule(BaseModule):
 
     The canonical base class supplies the trajectory, temporal basis, initial sensitivity
     estimate, discrete dictionary and evaluation metrics. Its PINQI networks are discarded
-    and its Toeplitz operators are never set up; the inherited ``forward`` is not usable.
+    and the inherited ``forward`` is not usable.
     """
 
     scale: torch.Tensor
@@ -162,6 +161,8 @@ class DiphModule(BaseModule):
             CG residual tolerance relative to the norm of the right-hand side.
         half_precision
             Evaluate the denoiser under float16 autocast on CUDA during sampling.
+        use_toeplitz
+            Use a density-weighted subspace Toeplitz Gram for CG normal-equation products during sampling.
         **kwargs
             Acquisition, dictionary and matching arguments of the canonical base module.
         """

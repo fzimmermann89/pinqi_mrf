@@ -10,7 +10,6 @@ import einops
 import mr2
 import torch
 from mr2.nn.CondMixin import CondMixin
-from mr2.operators.DifferentiableDictionaryMatchOp import _dictionary_match_scores
 
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import SubspaceLookup
@@ -405,36 +404,13 @@ class PINQI(torch.nn.Module):
 
     @torch.no_grad()
     def _initial_match(self, image: torch.Tensor) -> tuple[ParameterTuple, torch.Tensor]:
-        """Unregularized dictionary lookup reusing nonlinear_solver's dictionary and search kernel."""
+        """Unregularized dictionary lookup reusing nonlinear_solver's unit-normalized dictionary."""
         ddm = self.nonlinear_solver
         signal = image.swapaxes(0, 1).flatten(1).mT
         dtype = torch.result_type(signal, ddm.y)
         signal = signal.to(dtype)
         dictionary = ddm.y.to(dtype)
-        sig_r = signal.real.contiguous()
-        sig_i = signal.imag.contiguous() if signal.is_complex() else None
-        dict_r = dictionary.real.contiguous()
-        dict_i = dictionary.imag.contiguous() if dictionary.is_complex() else None
-        idx_chunks = [
-            _dictionary_match_scores(
-                sig_r[start : start + ddm.batch_size],
-                sig_i[start : start + ddm.batch_size] if sig_i is not None else None,
-                dict_r,
-                dict_i,
-                (),
-                (),
-                (),
-                (),
-                (),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ).argmax(dim=1)
-            for start in range(0, signal.shape[0], ddm.batch_size)
-        ]
-        idx = torch.cat(idx_chunks)
+        idx = torch.cat([(chunk @ dictionary.conj()).abs().argmax(dim=1) for chunk in signal.split(ddm.batch_size)])
         atom = dictionary[:, idx].mT
         norm_y = ddm.norm_y[idx].to(dtype.to_real())
         m0 = (atom.conj() * signal).sum(1) / norm_y

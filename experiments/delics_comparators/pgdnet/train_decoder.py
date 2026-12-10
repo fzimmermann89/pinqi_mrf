@@ -45,7 +45,7 @@ def train_decoder(
         Seed of initialization and sampling.
     """
     model = yaml.safe_load(config.read_text())['model']
-    acq = model.get('acquisition', model)
+    acq = model['acquisition']
     torch.manual_seed(seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     transform = LogRelaxationTransform(tuple(map(tuple, acq['relaxation_bounds'])))

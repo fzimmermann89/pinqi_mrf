@@ -334,7 +334,11 @@ def test_project_parameters_clamps_to_model_support() -> None:
 def test_pinqi_supports_map_and_image_parameter_priors(monkeypatch: pytest.MonkeyPatch, parameter_prior: str) -> None:
     """PINQI supports both priors with spatial and per-mode regularization starting at 1.0x."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
-    monkeypatch.setattr(torch._dynamo.config, 'disable', True)
+    with torch._dynamo.config.patch(disable=True):
+        _run_pinqi_prior_check(parameter_prior)
+
+
+def _run_pinqi_prior_check(parameter_prior: str) -> None:
     torch.manual_seed(0)
     ranges = ((-0.5, 0.5, 4), (-0.5, 0.5, 4))
     signalmodel = SubspaceLookup(
@@ -460,3 +464,49 @@ def test_reconstruct_full_kspace_caches_fixed_inputs_and_baseline(monkeypatch: p
         torch.testing.assert_close(a, b)
     module.teardown('fit')
     assert not module._val_cache
+
+
+def test_initial_match_matches_normalized_dot_product(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simplified PINQI._initial_match matches brute-force normalized dictionary lookup."""
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    module = create_small_finetune_module()
+    pinqi = module.pinqi
+    ddm = pinqi.nonlinear_solver
+    torch.manual_seed(0)
+    image = torch.randn(1, ddm.y.shape[0], 1, 1, 4, 4, dtype=torch.complex64)
+
+    params, fitted = pinqi._initial_match(image)
+
+    flat = image.swapaxes(0, 1).flatten(1).mT
+    scores = (flat @ ddm.y.conj()).abs()
+    expected_idx = scores.argmax(dim=1)
+    expected_atom = ddm.y[:, expected_idx].mT
+    expected_m0 = ((expected_atom.conj() * flat).sum(1) / ddm.norm_y[expected_idx]).reshape(1, 1, 1, 4, 4)
+    torch.testing.assert_close(params[0], expected_m0)
+    for param, grid in zip(params[1:], ddm.x, strict=True):
+        torch.testing.assert_close(param, grid[expected_idx].reshape(1, 1, 1, 4, 4))
+    assert fitted.shape == image.shape
+
+
+def test_modl_unet_denoiser_forward() -> None:
+    """SubspaceMoDL with denoiser='unet' runs the per-coefficient U-Net and preserves shape."""
+    import sys
+    from pathlib import Path
+
+    modl_dir = str(Path(__file__).resolve().parents[1] / 'experiments' / 'delics_comparators' / 'modl')
+    if modl_dir not in sys.path:
+        sys.path.insert(0, modl_dir)
+    from subspace_modl import SubspaceMoDL
+
+    model = SubspaceMoDL(
+        n_channels=4,
+        n_iterations=2,
+        cg_iterations=2,
+        denoiser='unet',
+        unet_features=(8, 16),
+    )
+    adjoint = torch.randn(1, 2, 1, 1, 16, 16, dtype=torch.complex64)
+    identity = mr2.operators.IdentityOp()
+    out = model(adjoint, identity)
+    assert out.shape == adjoint.shape
+    assert torch.isfinite(torch.view_as_real(out)).all()

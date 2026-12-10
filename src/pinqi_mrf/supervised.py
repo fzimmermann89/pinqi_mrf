@@ -179,7 +179,7 @@ class SupervisedModule(BaseModule):
         (coil_coefficients,) = mr2.operators.SensitivityOp(batch['csm'][:, None])(coefficients)
         (rhs,) = self.subspace_gram(coil_coefficients)
         if batch['noise_std'].any():
-            rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1], source='brainweb'))
+            rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1]))
         return self.compress_coils(rhs, batch['csm'])
 
     def training_step(self, batch: SupervisedBatch, _batch_idx: int) -> torch.Tensor:

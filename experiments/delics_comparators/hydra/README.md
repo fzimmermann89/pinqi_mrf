@@ -36,7 +36,7 @@ CONFIG=$HYDRA/LOO320-case000.yaml
 
 # 1. Once for all folds: train the mapper on about 240,000 simulated fingerprints for 50 epochs.
 .venv/bin/python $HYDRA/train.py --config $CONFIG --run_name HYDRA-mapper-320
-# 2. Per fold: select lambda on the nine training subjects, then evaluate the held-out subject.
+# 2. Per fold: select lambda on the 13 training subjects, then evaluate the held-out subject.
 .venv/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
     --output results/hydra/case000 --tune
 .venv/bin/python $HYDRA/evaluate.py --config $CONFIG --mapper checkpoints/HYDRA-mapper-320/best.ckpt \
@@ -132,7 +132,7 @@ the checkpoint rule and differs in loss, batch size and learning rate:
    with explicit transforms. It bounds ‖AᴴA‖ because the sensitivities have unit norm.
 3. **λ.** The published threshold of 5 is in the units of the original data. Here λ is relative to
    the largest singular value of Aᴴy of each slice, so λ = 1 returns zero. `evaluate.py --tune`
-   selects it from a logarithmic grid on the central slice of each of the nine training subjects of
+   selects it from a logarithmic grid on the central slice of each of the 13 training subjects of
    the fold, at the evaluation noise, by minimizing MAE(T1)/mean(T1) + MAE(T2)/mean(T2). The paper
    also chose λ experimentally.
 4. **Phase alignment.** The original dictionary is real by construction and the real part is taken
@@ -147,7 +147,7 @@ the checkpoint rule and differs in loss, batch size and learning rate:
    within the table range, plus the same grid shifted by 5 ms, omitting T2 > T1. The original grids
    start at 1 ms and 5 ms and are simulated by EPG for a 1000-frame FISP train.
    A seeded random split across both grids covers the relaxation range during validation.
-   Validation selects the mapper checkpoint. Use a new run name for each mapper training run.
+   Validation selects the mapper checkpoint (`best.ckpt`, overwritten if reusing a run name).
 6. **Background.** The script zeroes signatures below an absolute energy threshold. All voxels are
    mapped here and the existing metric mask selects tissue.
 7. **One mapper for all folds.** It sees no subject data. Only λ is fold-specific.

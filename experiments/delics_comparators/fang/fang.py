@@ -92,8 +92,9 @@ class FangModule(pl.LightningModule):
     """Separate T1 and T2 U-Nets on aliased subspace coefficient images.
 
     The input is the density-compensated NUFFT adjoint of the radial data, projected on the
-    fixed SVD basis of the dictionary and combined over coils. No iterative reconstruction,
-    Toeplitz operator or learned temporal feature extractor is involved.
+    fixed SVD basis of the dictionary and combined over coils. By default ``use_toeplitz=True``
+    uses ``DelicsFramePreparation`` for training data synthesis; set ``use_toeplitz=False``
+    for explicit forward/adjoint NUFFTs.
     """
 
     hparams: Any
@@ -143,6 +144,8 @@ class FangModule(pl.LightningModule):
             Number of random patches drawn from each training slice.
         output_scales
             T1 and T2 values in seconds that correspond to a network output of one.
+        use_toeplitz
+            Use DCF-weighted Toeplitz frame preparation and batched cuFINUFFT noise instead of explicit NUFFTs.
         """
         super().__init__()
         self.save_hyperparameters()
@@ -226,7 +229,10 @@ class FangModule(pl.LightningModule):
         sample = batch['delics']
         if self.hparams.use_toeplitz:
             coils, targets = self._frame_preparation()(sample, augment=False)
-            return {'features': self._features_from_coils(coils), **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')}}
+            return {
+                'features': self._features_from_coils(coils),
+                **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')},
+            }
         frames = sample.pop('frames').to(torch.complex64)[:, :, :, None]
         (kspace,) = self.nufft(frames)
         del frames

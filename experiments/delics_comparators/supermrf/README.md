@@ -72,12 +72,12 @@ Gram operator (`~4.6e-4` relative error vs explicit 320-frame NUFFT, ~230x faste
 three coefficients. Loss3 therefore lives in the domain of the network input and never touches noisy k-space.
 
 **Training data.** `SupervisedDataModule` supplies the cached coil frames and matched reference maps of the
-training subjects. `on_after_batch_transfer` encodes the frames with the explicit forward NUFFT and adds white
-complex noise at the RMS drawn by the dataset. The geometric and bias-field augmentation of the PINQI frame
-preparation is not applied.
+13 training subjects. By default (`use_toeplitz=True`), `on_after_batch_transfer` uses
+`DelicsFramePreparation(..., augment=False)` (DCF-weighted per-frame Toeplitz + batched cuFINUFFT white noise);
+set `use_toeplitz=False` for explicit forward NUFFT encoding. Geometric and bias-field augmentation are not applied.
 
-**Optimization.** Adam, learning rate 1e-4, weight decay 1e-4, 100 epochs with one step to 2e-5 after epoch 80.
-No EMA, no gradient clipping. Only `last.ckpt` is kept.
+**Optimization.** Adam, learning rate 1e-4, weight decay 1e-4, norm gradient clipping 1.0, 100 epochs with one step
+to 2e-5 after epoch 80. No EMA. Latest epoch and `last.ckpt` are kept (validation every 5 epochs is monitoring-only).
 
 ## Necessary adaptations
 
@@ -159,10 +159,8 @@ Synthetic data and the MR2 default signal model; no DELICS data and no experimen
 ## Limitations and blockers
 
 - Not trained or evaluated on DELICS; the frame cache and dictionary are not on this machine.
-- Cost. Each training step applies the explicit forward and adjoint NUFFT to 2,560 frame-coil images three times
-  per slice (data, prediction, reference). At the local rate of roughly 19 s per slice, 100 epochs over an
-  assumed 360 training slices take about 190 hours per fold; the H100 rate is unmeasured. Nothing was done to
-  shorten it.
+- Cost with `use_toeplitz=False`: explicit forward/adjoint NUFFTs over 2,560 frame-coil images three times per slice
+  took ~19 s/slice on RTX 4080. With the default `use_toeplitz=True`, `sample()` and batch prep are ~16–230x faster.
 - The rank-three choice is not verified on the DELICS dictionary. In the synthetic check the first three of ten
   coefficients hold 99.0% to 99.8% of the clean signal energy.
 - The radial cache is not checked against a canonical CG reconstruction here; that parity check belongs to a

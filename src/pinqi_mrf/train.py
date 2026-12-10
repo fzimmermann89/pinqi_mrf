@@ -543,6 +543,20 @@ class BaseModule(pl.LightningModule):
         baseline_parameters = self.baseline(rhs, normal_op)
         return (coil_rhs, csm_initial, *baseline_parameters)
 
+    def _cached_val(
+        self,
+        cache_key: tuple[int, int] | None,
+        compute: Callable[[], tuple[torch.Tensor, ...]],
+    ) -> tuple[torch.Tensor, ...]:
+        """Return cached CPU validation tensors moved to device, computing once on miss."""
+        cached = self._val_cache.get(cache_key) if cache_key is not None else None
+        if cached is None:
+            computed = compute()
+            if cache_key is not None:
+                self._val_cache[cache_key] = tuple(tensor.detach().cpu() for tensor in computed)
+            return computed
+        return tuple(tensor.to(self.device) for tensor in cached)
+
     def reconstruct_full_kspace(
         self,
         kspace: torch.Tensor,
@@ -550,12 +564,7 @@ class BaseModule(pl.LightningModule):
         cache_key: tuple[int, int] | None = None,
     ) -> tuple[ParameterTuple, ParameterTuple]:
         """Reconstruct PINQI and baseline parameter maps from full k-space."""
-        fixed = self._val_cache.get(cache_key) if cache_key is not None else None
-        if fixed is None:
-            fixed = self._fixed_full_kspace_inputs(kspace)
-            if cache_key is not None:
-                self._val_cache[cache_key] = tuple(tensor.cpu() for tensor in fixed)
-        coil_rhs, csm_initial, *baseline = (tensor.to(self.device) for tensor in fixed)
+        coil_rhs, csm_initial, *baseline = self._cached_val(cache_key, lambda: self._fixed_full_kspace_inputs(kspace))
         _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
         return parameters[-1], tuple(baseline)
 

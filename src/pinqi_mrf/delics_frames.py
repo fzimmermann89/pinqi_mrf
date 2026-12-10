@@ -222,16 +222,17 @@ class DelicsFramePreparation:
         gram = nufft.toeplitz(weight=weight)
         kernel = cast(torch.Tensor, gram._kernel)
         self.kernel = kernel.reshape(len(basis), *kernel.shape[-2:])
-        self.omega = nufft._omega.contiguous()
-        self.omega_x = self.omega[:, 0].reshape(-1).contiguous()
-        self.omega_y = self.omega[:, 1].reshape(-1).contiguous()
+        omega = nufft._omega.contiguous()
+        self.n_readout = int(omega.shape[-1])
+        self.omega_x = omega[:, 0].reshape(-1).contiguous()
+        self.omega_y = omega[:, 1].reshape(-1).contiguous()
         self.weighted_basis = (basis.conj() * nufft.scale.to(basis.device)).T.contiguous()
         self.sample_weight: torch.Tensor | None = (
-            torch.broadcast_to(weight.squeeze().to(basis.device), (len(basis), self.omega.shape[-1])).contiguous()
+            torch.broadcast_to(weight.squeeze().to(basis.device), (len(basis), self.n_readout)).contiguous()
             if weight is not None
             else None
         )
-        self.plans: dict[tuple[str, int, int], Any] = {}
+        self.plans: dict[tuple[int, int], Any] = {}
 
     def close(self) -> None:
         """Destroy native plans while the CUDA context is still active."""
@@ -240,13 +241,7 @@ class DelicsFramePreparation:
             self.plans.clear()
 
     @torch.no_grad()
-    def noise_rhs(
-        self,
-        standard_deviation: torch.Tensor,
-        n_coils: int,
-        *,
-        source: Literal['delics', 'brainweb'] = 'delics',
-    ) -> torch.Tensor:
+    def noise_rhs(self, standard_deviation: torch.Tensor, n_coils: int) -> torch.Tensor:
         """Project exact white k-space noise through a reusable type-one NUFFT plan."""
         import cufinufft  # type: ignore[import-untyped]
 
@@ -255,7 +250,7 @@ class DelicsFramePreparation:
         batch_size = len(standard_deviation)
         n_transforms = n_coefficients * batch_size * n_coils
         stream = torch.cuda.current_stream(self.basis.device)
-        key = (source, n_transforms, stream.cuda_stream)
+        key = (n_transforms, stream.cuda_stream)
         if key not in self.plans:
             plan = cufinufft.Plan(
                 1,
@@ -275,7 +270,7 @@ class DelicsFramePreparation:
             self.plans[key] = plan
         plan = self.plans[key]
         noise = torch.randn(
-            (n_timepoints, batch_size, n_coils, self.omega.shape[-1]),
+            (n_timepoints, batch_size, n_coils, self.n_readout),
             dtype=torch.complex64,
             device=self.basis.device,
         )
@@ -302,10 +297,10 @@ class DelicsFramePreparation:
         frames = batch.pop('frames')
         batch_size, n_timepoints, n_coils, height, width = frames.shape
         targets = {
-            'm0': batch['m0'].clone(),
-            't1': batch['t1'].clone(),
-            't2': batch['t2'].clone(),
-            'mask': batch['mask'].clone(),
+            'm0': batch['m0'].clone() if augment else batch['m0'],
+            't1': batch['t1'].clone() if augment else batch['t1'],
+            't2': batch['t2'].clone() if augment else batch['t2'],
+            'mask': batch['mask'].clone() if augment else batch['mask'],
             'noise_std': batch['noise_std'],
         }
         transforms: list[_Transform] = []
@@ -333,12 +328,9 @@ class DelicsFramePreparation:
                 targets['t1'][index], targets['t2'][index] = t1, t2
                 targets['mask'][index] = mask
         n_coefficients = len(self.basis[0])
-        rhs = torch.zeros((n_coefficients, batch_size * n_coils, height, width), device=frames.device, dtype=torch.complex64)
-        projection = (
-            torch.zeros((n_coefficients, batch_size * n_coils, height, width), device=frames.device, dtype=torch.complex64)
-            if return_projection
-            else None
-        )
+        shape = (n_coefficients, batch_size * n_coils, height, width)
+        rhs = torch.zeros(shape, device=frames.device, dtype=torch.complex64)
+        projection = torch.zeros(shape, device=frames.device, dtype=torch.complex64) if return_projection else None
         # Bound workspaces to eight frames, without allocating a second full frame batch.
         for start in range(0, n_timepoints, 8):
             end = min(start + 8, n_timepoints)
@@ -347,7 +339,8 @@ class DelicsFramePreparation:
                     (end - start, batch_size, n_coils, height, width), device=frames.device, dtype=torch.complex64
                 )
                 for index, transform in enumerate(transforms):
-                    images[:, index] = _warp(frames[index, start:end].to(torch.complex64), transform) * multipliers[index]
+                    warped = _warp(frames[index, start:end].to(torch.complex64), transform)
+                    images[:, index] = warped * multipliers[index]
             else:
                 images = frames[:, start:end].movedim(0, 1).to(torch.complex64)
             images = images.reshape(end - start, batch_size * n_coils, height, width)
