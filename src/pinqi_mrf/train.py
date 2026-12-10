@@ -4,7 +4,7 @@ import copy
 import gc
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 import cmap
 import einops
@@ -85,7 +85,6 @@ class BaseModule(pl.LightningModule):
     """Shared reconstruction plumbing for PINQI-MRF training regimes."""
 
     hparams: Any
-    reconstruction_type: ClassVar[type[PINQI]] = PINQI
     _parameter_mask = staticmethod(parameter_mask)
 
     def __init__(
@@ -134,7 +133,7 @@ class BaseModule(pl.LightningModule):
             n_spokes=self.signalmodel.n_timepoints,
             n_readout_samples=self.acquisition_config.n_readout_samples,
         )
-        self.pinqi = self.reconstruction_type(
+        self.pinqi = PINQI(
             signalmodel=self.signalmodel,
             n_subspace_coefficients=self.acquisition_config.n_subspace_coefficients,
             parameter_ranges=self.acquisition_config.parameter_ranges,

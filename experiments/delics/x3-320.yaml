@@ -36,6 +36,9 @@ model:
       - 1.0
       - 220
   pinqi:
+    parameter_prior: image
+    initial_cg_iterations: 5
+    spatial_regularization: false
     n_features_image_net:
     - 48
     - 64
