@@ -15,6 +15,7 @@ from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import create_radial_trajectory
 from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.delics_frames import DelicsFramePreparation
 from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -111,6 +112,7 @@ class FangModule(pl.LightningModule):
         patch_size: int = 64,  # noqa: ARG002
         patches_per_slice: int = 4,  # noqa: ARG002
         output_scales: tuple[float, float] = (5.0, 0.5),  # noqa: ARG002
+        use_toeplitz: bool = True,  # noqa: ARG002
     ) -> None:
         """Set up the fixed radial encoding, the SVD basis and the two regression networks.
 
@@ -165,31 +167,17 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
+        self._frame_prep: DelicsFramePreparation | None = None
         self._val_cache: dict[int, torch.Tensor] = {}
 
+    def _frame_preparation(self) -> DelicsFramePreparation:
+        if self._frame_prep is None or self._frame_prep.basis.device != self.device:
+            self._frame_prep = DelicsFramePreparation(self.nufft, self.basis, weight=self.dcf)
+        return self._frame_prep
+
     @torch.no_grad()
-    def features(self, kspace: torch.Tensor) -> torch.Tensor:
-        """Compute the fixed network input from radial k-space.
-
-        Each slice is gridded with density compensation, projected on the SVD basis,
-        combined over coils with Inati sensitivity maps estimated from the same images,
-        and scaled to unit energy per voxel.
-
-        Parameters
-        ----------
-        kspace
-            Radial data with shape `(batch, time, coils, 1, 1, samples)`.
-
-        Returns
-        -------
-            Real features `(Re c1, Im c1, Re c2, ...)` with shape `(batch, 2 * coefficients, y, x)`.
-        """
-        if kspace.shape[1] < len(self.basis):
-            raise ValueError('K-space has fewer time points than the temporal basis.')
-        (frames,) = self.nufft.H(self.dcf * kspace[:, : len(self.basis)])
-        coils = einops.einsum(self.basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
-        del frames
-        # Sensitivities from the dominant combination of coefficient images (phase-anchored across batch sizes).
+    def _features_from_coils(self, coils: torch.Tensor) -> torch.Tensor:
+        """Combine coil subspace images with phase-anchored Inati CSM and unit voxel energy."""
         flat = coils.flatten(2)
         dominant = torch.linalg.eigh(flat @ flat.mH)[1][..., -1]
         dominant = dominant * torch.sgn(dominant[..., :1]).conj()
@@ -200,6 +188,16 @@ class FangModule(pl.LightningModule):
         energy = torch.linalg.vector_norm(image, dim=1, keepdim=True)
         image = image / energy.clamp_min(torch.finfo(energy.dtype).tiny)
         return torch.view_as_real(image).movedim(-1, 2).flatten(1, 2)
+
+    @torch.no_grad()
+    def features(self, kspace: torch.Tensor) -> torch.Tensor:
+        """Compute the fixed network input from radial k-space."""
+        if kspace.shape[1] < len(self.basis):
+            raise ValueError('K-space has fewer time points than the temporal basis.')
+        (frames,) = self.nufft.H(self.dcf * kspace[:, : len(self.basis)])
+        coils = einops.einsum(self.basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
+        del frames
+        return self._features_from_coils(coils)
 
     def forward(self, kspace: torch.Tensor) -> torch.Tensor:
         """Estimate relaxation times from radial k-space.
@@ -226,6 +224,9 @@ class FangModule(pl.LightningModule):
         if not self.training or not isinstance(batch, dict) or 'delics' not in batch:
             return batch
         sample = batch['delics']
+        if self.hparams.use_toeplitz:
+            coils, targets = self._frame_preparation()(sample, augment=False)
+            return {'features': self._features_from_coils(coils), **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')}}
         frames = sample.pop('frames').to(torch.complex64)[:, :, :, None]
         (kspace,) = self.nufft(frames)
         del frames
@@ -300,8 +301,10 @@ class FangModule(pl.LightningModule):
             )
 
     def teardown(self, stage: str) -> None:
-        """Release cached validation features."""
+        """Release cached validation features and native cuFINUFFT plans."""
         self._val_cache.clear()
+        if self._frame_prep is not None:
+            self._frame_prep.close()
         super().teardown(stage)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:

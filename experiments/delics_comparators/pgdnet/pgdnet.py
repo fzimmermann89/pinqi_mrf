@@ -20,7 +20,7 @@ import torch
 from lightning.pytorch.core.optimizer import LightningOptimizer
 
 from pinqi_mrf.data import BatchType
-from pinqi_mrf.delics_frames import DelicsFrameBatch, _draw_transform, _warp
+from pinqi_mrf.delics_frames import DelicsFrameBatch, DelicsFramePreparation, _draw_transform, _warp
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 from pinqi_mrf.supervised import SupervisedModule
 
@@ -175,6 +175,26 @@ class PGDNet(torch.nn.Module):
                 gradient = rhs - normal_image
         return images, parameters, sq_errors
 
+    def forward_explicit(
+        self, kspace: torch.Tensor, acquisition: mr2.operators.LinearOperator, *, final_residual: bool = True
+    ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor]]:
+        """Explicit forward/adjoint NUFFT unrolling (used when ``use_toeplitz=False``)."""
+        image: torch.Tensor | float = 0.0
+        residual = kspace
+        images: list[torch.Tensor] = []
+        parameters: list[ParameterTuple] = []
+        dc_losses: list[torch.Tensor] = []
+        for stage, raw_step_size in enumerate(self.step_sizes):
+            step_size = raw_step_size.clamp(1e-4, 5.0)
+            (gradient,) = acquisition.H(residual)
+            image, parameter = self.proximal(image + step_size * gradient)
+            images.append(image)
+            parameters.append(parameter)
+            if final_residual or stage + 1 < len(self.step_sizes):
+                residual = kspace - acquisition(image)[0]
+                dc_losses.append(torch.view_as_real(residual).square().mean())
+        return images, parameters, dc_losses
+
 
 class PGDNetModule(SupervisedModule):
     """Train and evaluate PGD-Net on the data and with the metrics of the PINQI experiment.
@@ -193,6 +213,7 @@ class PGDNetModule(SupervisedModule):
         map_scales: tuple[float, float] = (1.0, 0.1),
         map_loss_weights: tuple[float, float, float] = (1.0, 0.3, 0.6),
         data_consistency_weight: float = 1e-3,
+        use_toeplitz: bool = True,
         **kwargs: object,
     ) -> None:
         """Initialize the module.
@@ -234,6 +255,7 @@ class PGDNetModule(SupervisedModule):
                 'map_scales': map_scales,
                 'map_loss_weights': map_loss_weights,
                 'data_consistency_weight': data_consistency_weight,
+                'use_toeplitz': use_toeplitz,
             }
         )
         del self.pinqi, self.pinqi_ema
@@ -289,17 +311,31 @@ class PGDNetModule(SupervisedModule):
             device=self.device,
             generator=torch.Generator(self.device).manual_seed(0),
         )
-        norm = self.subspace_gram.operator_norm(initial_value, dim=None)  # type: ignore[union-attr]
+        norm = (
+            self.subspace_gram.operator_norm(initial_value, dim=None)  # type: ignore[union-attr]
+            if self.hparams.use_toeplitz
+            else (encoding.H @ encoding).operator_norm(initial_value, dim=None)
+        )
         self.encoding = (nufft, encoding, float(norm))
 
     @torch.no_grad()
     def on_after_batch_transfer(self, batch: object, dataloader_idx: int) -> object:
-        """Replace training coil frames by their radial k-space."""
+        """Prepare training subspace RHS (Toeplitz + batched cuFINUFFT) or explicit radial k-space."""
         _ = dataloader_idx
         if self.training and isinstance(batch, dict) and 'delics' in batch:
             sample = batch['delics']
             if 'frames' in sample:
-                batch['delics_kspace'], batch['delics'] = self.simulate_kspace(sample)
+                if self.hparams.use_toeplitz:
+                    if self._frame_preparation is None:
+                        if self.encoding is None:
+                            raise RuntimeError('Acquisition operators have not been initialized.')
+                        basis = self.signalmodel.pca.compression_matrix.mH
+                        self._frame_preparation = DelicsFramePreparation(
+                            self.encoding[0], basis.reshape(-1, basis.shape[-1])
+                        )
+                    batch['delics_coil_rhs'], batch['delics'] = self._frame_preparation(sample)
+                else:
+                    batch['delics_kspace'], batch['delics'] = self.simulate_kspace(sample)
             else:
                 batch['delics_kspace'] = sample['kspace']
         return batch
@@ -370,6 +406,18 @@ class PGDNetModule(SupervisedModule):
             raise RuntimeError('Acquisition operators have not been initialized.')
         _, encoding, norm = self.encoding
         kspace = kspace[:, : self.signalmodel.n_timepoints]
+        if not self.hparams.use_toeplitz:
+            enc_scaled = (1.0 / math.sqrt(norm)) * encoding
+            (coil_rhs_s,) = enc_scaled.H(kspace)
+            sensitivity = mr2.operators.SensitivityOp(self.estimate_initial_csm(coil_rhs_s)[:, None])
+            magnitude = torch.linalg.vector_norm(sensitivity.H(coil_rhs_s)[0], dim=1).flatten(start_dim=1)
+            scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
+            images, parameters, dc_losses = self.pgdnet.forward_explicit(
+                kspace / scale[:, None],
+                enc_scaled @ sensitivity,
+                final_residual=final_residual and self.hparams.data_consistency_weight != 0,
+            )
+            return images, parameters, dc_losses, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
         (coil_rhs,) = encoding.H(kspace)
         csm = self.estimate_initial_csm(coil_rhs)
         return self._forward_from_coil_rhs(
@@ -386,6 +434,7 @@ class PGDNetModule(SupervisedModule):
         *,
         norm: float,
         kspace: torch.Tensor | None = None,
+        include_dc_without_kspace: bool = False,
     ) -> tuple[list[torch.Tensor], list[ParameterTuple], list[torch.Tensor], torch.Tensor]:
         if self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
@@ -398,11 +447,22 @@ class PGDNetModule(SupervisedModule):
         rhs = rhs_unscaled / scale[:, None]
         normal_op = (1.0 / norm) * (sensitivity.H @ self.subspace_gram @ sensitivity)
         kspace_norm_sq = None
+        kspace_numel = 0
         if kspace is not None:
             kspace_scaled = kspace / scale[:, None]
             kspace_norm_sq = (kspace_scaled.conj() * kspace_scaled).real.sum()
+            kspace_numel = kspace_scaled.numel()
+        elif include_dc_without_kspace:
+            # ||y||^2 is constant w.r.t. x, so omitting it preserves the exact DC gradient.
+            kspace_norm_sq = rhs.new_zeros((), dtype=torch.float32)
+            kspace_numel = (
+                len(coil_rhs)
+                * self.signalmodel.n_timepoints
+                * coil_rhs.shape[2]
+                * self.acquisition_config.n_readout_samples
+            )
         images, parameters, sq_errors = self.pgdnet(rhs, normal_op, kspace_norm_sq=kspace_norm_sq)
-        dc_losses = [sq / (2 * kspace.numel()) for sq in sq_errors] if kspace is not None else []
+        dc_losses = [sq / (2 * kspace_numel) for sq in sq_errors] if kspace_numel else []
         return images, parameters, dc_losses, scale / (math.sqrt(norm) * self.pgdnet.decoder.scale)
 
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
@@ -429,6 +489,8 @@ class PGDNetModule(SupervisedModule):
         """Reconstruct PGD-Net and control parameter maps for the inherited validation."""
         if self.encoding is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
+        if not self.hparams.use_toeplitz:
+            return self.reconstruct(kspace), self.cg_control(kspace)
         _, encoding, norm = self.encoding
         if cache_key is not None and cache_key in self._val_cache:
             coil_rhs, csm, *baseline = (tensor.to(self.device) for tensor in self._val_cache[cache_key])
@@ -448,7 +510,19 @@ class PGDNetModule(SupervisedModule):
     def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor | None:  # type: ignore[override]
         """Compute Eq. 5 of the paper: map errors of the last stage and k-space errors of all stages."""
         reference = cast(BatchType, batch['delics'])
-        _, parameters, dc_losses, m0_scale = self(batch['delics_kspace'])
+        if 'delics_coil_rhs' in batch:
+            if self.encoding is None:
+                raise RuntimeError('Acquisition operators have not been initialized.')
+            coil_rhs = batch['delics_coil_rhs']
+            csm = self.estimate_initial_csm(coil_rhs)
+            _, parameters, dc_losses, m0_scale = self._forward_from_coil_rhs(
+                coil_rhs,
+                csm,
+                norm=self.encoding[2],
+                include_dc_without_kspace=self.hparams.data_consistency_weight != 0,
+            )
+        else:
+            _, parameters, dc_losses, m0_scale = self(batch['delics_kspace'])
         data_consistency = (
             sum(dc_losses)
             if (self.hparams.data_consistency_weight and dc_losses)

@@ -19,6 +19,7 @@ import torch
 from pinqi_mrf.acquisition import RADIAL_GOLDEN_ANGLE, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
 from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.delics_frames import DelicsFramePreparation
 from pinqi_mrf.metrics import evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import ParameterTuple
@@ -150,6 +151,7 @@ class MoDLModule(pl.LightningModule):
         csm_estimation_iterations: int = 10,  # noqa: ARG002
         csm_estimation_smoothing_width: int = 11,  # noqa: ARG002
         nonlinear_solver_batch_size: int = 2048,
+        use_toeplitz: bool = True,  # noqa: ARG002
     ) -> None:
         """Initialize the network, the temporal basis and the matching dictionary.
 
@@ -214,6 +216,7 @@ class MoDLModule(pl.LightningModule):
         self.operators: dict[str, mr2.operators.LinearOperator] = {}
         self.basis: torch.Tensor | None = None
         self.encoding_scale: torch.Tensor | None = None
+        self.frame_preparation: DelicsFramePreparation | None = None
         self._val_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def setup_acquisition(self) -> None:
@@ -238,24 +241,25 @@ class MoDLModule(pl.LightningModule):
         mixing = mr2.operators.EinsumOp(
             self.basis, 'time coeff, batch coeff coil one time readout -> batch time coil one readout'
         )
-        # Echo-wise NUFFT of time frames, used to simulate training data and build the exact Toeplitz Gram.
         frame_fourier = mr2.operators.NonUniformFastFourierOp(
             direction=(-2, -1),
             recon_matrix=matrix,
             encoding_matrix=matrix,
             traj=create_radial_trajectory(self.hparams.n_timepoints, n_readout).trajectory.to(self.device),
         )
-        subspace_gram = frame_fourier.toeplitz(weight=None, subspace=self.signalmodel.pca, subspace_dim=1)
-        self.operators = {
-            'encoding': mixing @ fourier,
-            'frame_fourier': frame_fourier,
-            'subspace_gram': subspace_gram,
-        }
+        self.operators = {'encoding': mixing @ fourier, 'frame_fourier': frame_fourier}
         generator = torch.Generator(device=self.device).manual_seed(42)
         start = torch.randn(
             1, self.basis.shape[1], 1, 1, size, size, dtype=torch.complex64, device=self.device, generator=generator
         )
-        self.encoding_scale = subspace_gram.operator_norm(start, dim=None).amax().real
+        if self.hparams.use_toeplitz:
+            subspace_gram = frame_fourier.toeplitz(weight=None, subspace=self.signalmodel.pca, subspace_dim=1)
+            self.operators['subspace_gram'] = subspace_gram
+            self.frame_preparation = DelicsFramePreparation(frame_fourier, self.basis)
+            normal = subspace_gram
+        else:
+            normal = self.operators['encoding'].H @ self.operators['encoding']
+        self.encoding_scale = normal.operator_norm(start, dim=None).amax().real
 
     def on_fit_start(self) -> None:
         """Create the encoding and load optional initial weights."""
@@ -316,7 +320,12 @@ class MoDLModule(pl.LightningModule):
         sensitivity = mr2.operators.SensitivityOp(csm[:, None])
         (adjoint,) = sensitivity.H(coil_adjoint)
         scale = self.encoding_scale.reciprocal()
-        normal_operator = scale * (sensitivity.H @ self.operators['subspace_gram'] @ sensitivity)
+        gram = (
+            self.operators['subspace_gram']
+            if self.hparams.use_toeplitz
+            else self.operators['encoding'].H @ self.operators['encoding']
+        )
+        normal_operator = scale * (sensitivity.H @ gram @ sensitivity)
         return self.modl(adjoint * scale, normal_operator)
 
     @torch.no_grad()
@@ -332,6 +341,9 @@ class MoDLModule(pl.LightningModule):
         if not self.training:
             return batch
         sample = batch['delics']
+        if self.hparams.use_toeplitz and self.frame_preparation is not None:
+            coil_adjoint, targets = self.frame_preparation(sample, augment=False, return_projection=True)
+            return {'coil_adjoint': coil_adjoint, 'projection': targets['projection']}
         frames = sample['frames'].to(torch.complex64)[:, :, :, None]
         (kspace,) = self.operators['frame_fourier'](frames)
         # Complex standard normal samples have unit total variance.
@@ -341,7 +353,11 @@ class MoDLModule(pl.LightningModule):
 
     def training_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Minimize the squared error of the final coefficient images (Eq. 13)."""
-        images, csm = self(batch['kspace'])
+        if 'coil_adjoint' in batch:
+            csm = self.estimate_csm(batch['coil_adjoint'])
+            images = self._reconstruct_coefficients(batch['coil_adjoint'], csm)
+        else:
+            images, csm = self(batch['kspace'])
         # Least-squares coil combination with the maps of the encoding, so that
         # target and reconstruction share one phase and intensity gauge.
         target = (csm[:, None].conj() * batch['projection']).sum(2, keepdim=True)
@@ -374,8 +390,10 @@ class MoDLModule(pl.LightningModule):
             )
 
     def teardown(self, stage: str) -> None:
-        """Release cached validation inputs."""
+        """Release cached validation inputs and native cuFINUFFT plans."""
         self._val_cache.clear()
+        if self.frame_preparation is not None:
+            self.frame_preparation.close()
         super().teardown(stage)
 
     def configure_optimizers(self) -> torch.optim.Optimizer:
