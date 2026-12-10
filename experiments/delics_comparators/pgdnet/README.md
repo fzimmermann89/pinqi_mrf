@@ -14,13 +14,18 @@ Eq. 4, for `T = 5` stages starting at `x = 0`:
     m = (T1, T2, ρ) = G(g)        encoder shared by all stages
     x = ρ · Bloch(T1, T2)         frozen, pretrained fingerprint decoder
 
-- `H` is applied explicitly: ten-coefficient PCA subspace expansion, eight coil sensitivities and a
-  forward NUFFT at the DELICS radial coordinates (`mr2.operators.NonUniformFastFourierOp`); `Hᴴ` is its
-  adjoint. No Toeplitz operator, density compensation, line search or CG is used by PGD-Net.
+- By default (`use_toeplitz=True`), training data synthesis uses `DelicsFramePreparation`
+  (per-frame Toeplitz normal + batched cuFINUFFT white noise) and the unrolled gradient updates
+  `Hᴴ(y − H x) = Hᴴ y − (Hᴴ H) x` use MR2's subspace Toeplitz Gram operator (`~9.4e-5` gradient /
+  `~3.8e-7` DC relative error vs explicit NUFFT, ~300x faster). Setting `use_toeplitz=False`
+  uses explicit forward/adjoint NUFFTs for both. No density compensation, line search or CG is used.
 - Eq. 5: `Σ_j β_j MSE(m_j, m_j^(T)) + λ Σ_t MSE(y, H x^(t))`, `β = [1, 0.3, 0.6]` for T1, T2, ρ and
-  `λ = 1e-3`. The second term is the mean squared k-space residual of every stage.
-- Adam, learning rate `1e-3` for encoder and step sizes alike, batch size one, 500 epochs, no schedule,
-  weight decay, gradient clipping or EMA.
+  `λ = 1e-3`. In the default Toeplitz frame-training path (no k-space `y` formed), the constant
+  `‖y‖²` term is omitted from the logged `train/data_consistency` and `train/loss` (preserving
+  exact DC gradients, offset by a per-batch constant so logged DC can be negative).
+- Adam, learning rate `1e-3` for encoder and step sizes alike (step sizes clamped to `[1e-4, 5.0]`),
+  batch size 1, 100 epochs in `PGDNET320-case000.yaml` (paper: 500 on 105 slices), norm gradient
+  clipping `1.0`, no LR schedule, weight decay or EMA.
 - The encoder is first trained alone on back-projected coefficient images (one stage, map loss only).
 - The maps of the last stage are the output. There is no dictionary matching.
 
@@ -36,8 +41,7 @@ Eq. 4, for `T = 5` stages starting at `x = 0`:
 
 `PGDNetModule` subclasses `pinqi_mrf.supervised.SupervisedModule` of the experiment snapshot
 (`experiments/delics`) for the datasets, folds, signal model, sensitivity
-estimation, masks and metrics. No shared source file is changed. The other nine folds only differ in
-`train_case_ids` and `val_case_ids`.
+estimation, masks and metrics. The other 13 folds only differ in `train_case_ids` and `val_case_ids`.
 
 ## Inputs
 
@@ -47,11 +51,11 @@ estimation, masks and metrics. No shared source file is changed. The other nine 
 - `model.acquisition.reference_dictionary`: `dictionary-two.mat`, fingerprints after two preparatory trains.
 - `model.decoder_checkpoint`: written by `train_decoder.py`.
 
-Training k-space is made in `PGDNetModule.simulate_kspace`: the coil frames get the geometric and
-bias-field augmentation of the PINQI runs, are encoded with the forward NUFFT and receive white
-complex noise of the drawn RMS (0.002 to 0.01). The inherited `DelicsFramePreparation`, which returns
-Toeplitz subspace data without k-space, is not used. With equal random draws and no noise both give
-the same adjoint data (relative difference 1.5e-6) and identical target maps.
+Training data are prepared in `on_after_batch_transfer`: by default (`use_toeplitz=True`) via
+`DelicsFramePreparation` (PINQI geometric/bias-field augmentation, per-frame Toeplitz normal,
+batched cuFINUFFT white noise RMS 0.002 to 0.01); with `use_toeplitz=False`, `simulate_kspace`
+encodes the augmented frames with explicit forward NUFFTs. With equal random draws and no noise
+both give the same adjoint data (relative difference 1.5e-6) and identical target maps.
 
 ## Execution
 
@@ -72,8 +76,9 @@ Run from the repository root with the environment of `train.slurm` of the experi
         --folder data/delics/radial
 
 Step 2 is also the non-unrolled encoder of the paper's "W/O" column and can be evaluated with
-`evaluate.py`. Only `last.ckpt` is written, so the held-out subject, which is validated after each
-epoch for monitoring, does not select the checkpoint. A module checkpoint contains decoder, encoder
+`evaluate.py`. Held-out monitoring validation runs every 10 epochs (`check_val_every_n_epoch: 10`)
+with cached validation inputs and selects nothing (`save_top_k=1, save_last=True` writes the latest
+epoch and `last.ckpt`). A module checkpoint contains decoder, encoder
 and temporal basis and reloads without the files of steps 1 and 2.
 
 Guards: training refuses to start without a decoder file (unless resumed from a module checkpoint),

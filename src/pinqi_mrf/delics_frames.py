@@ -208,16 +208,31 @@ class DelicsFramePreparation:
     adjoint. Only fixed kernels, trajectory, basis and cuFINUFFT plans persist.
     """
 
-    def __init__(self, nufft: mr2.operators.NonUniformFastFourierOp, basis: torch.Tensor) -> None:
+    def __init__(
+        self,
+        nufft: mr2.operators.NonUniformFastFourierOp,
+        basis: torch.Tensor,
+        *,
+        weight: torch.Tensor | None = None,
+    ) -> None:
         """Prepare the fixed trajectory and frame-normal kernels on the training device."""
         self.nufft = nufft
         self.basis = basis
         # MR2 exposes the frame normal through its Gram operator; reuse its scaled kernel.
-        gram = nufft.toeplitz()
+        gram = nufft.toeplitz(weight=weight)
         kernel = cast(torch.Tensor, gram._kernel)
         self.kernel = kernel.reshape(len(basis), *kernel.shape[-2:])
-        self.omega = nufft._omega.contiguous()
-        self.plans: dict[tuple[str, int, int], Any] = {}
+        omega = nufft._omega.contiguous()
+        self.n_readout = int(omega.shape[-1])
+        self.omega_x = omega[:, 0].reshape(-1).contiguous()
+        self.omega_y = omega[:, 1].reshape(-1).contiguous()
+        self.weighted_basis = (basis.conj() * nufft.scale.to(basis.device)).T.contiguous()
+        self.sample_weight: torch.Tensor | None = (
+            torch.broadcast_to(weight.squeeze().to(basis.device), (len(basis), self.n_readout)).contiguous()
+            if weight is not None
+            else None
+        )
+        self.plans: dict[tuple[int, int], Any] = {}
 
     def close(self) -> None:
         """Destroy native plans while the CUDA context is still active."""
@@ -226,24 +241,18 @@ class DelicsFramePreparation:
             self.plans.clear()
 
     @torch.no_grad()
-    def noise_rhs(
-        self,
-        standard_deviation: torch.Tensor,
-        n_coils: int,
-        *,
-        source: Literal['delics', 'brainweb'] = 'delics',
-    ) -> torch.Tensor:
+    def noise_rhs(self, standard_deviation: torch.Tensor, n_coils: int) -> torch.Tensor:
         """Project exact white k-space noise through a reusable type-one NUFFT plan."""
         import cufinufft  # type: ignore[import-untyped]
 
         n_timepoints, n_coefficients = self.basis.shape
         height, width = self.kernel.shape[-2] // 2, self.kernel.shape[-1] // 2
         batch_size = len(standard_deviation)
-        n_transforms = batch_size * n_coils
+        n_transforms = n_coefficients * batch_size * n_coils
         stream = torch.cuda.current_stream(self.basis.device)
-        key = (source, n_transforms, stream.cuda_stream)
+        key = (n_transforms, stream.cuda_stream)
         if key not in self.plans:
-            self.plans[key] = cufinufft.Plan(
+            plan = cufinufft.Plan(
                 1,
                 (height, width),
                 n_transforms,
@@ -257,76 +266,86 @@ class DelicsFramePreparation:
                 gpu_method=1,
                 gpu_maxbatchsize=n_transforms,
             )
+            plan.setpts(self.omega_x, self.omega_y)
+            self.plans[key] = plan
         plan = self.plans[key]
         noise = torch.randn(
-            (n_timepoints, batch_size, n_coils, self.omega.shape[-1]),
+            (n_timepoints, batch_size, n_coils, self.n_readout),
             dtype=torch.complex64,
             device=self.basis.device,
         )
         # Complex randn already has unit total variance; do not divide by sqrt(2) again.
         noise.mul_(standard_deviation[None, :, None, None])
-        noise = noise.reshape(n_timepoints, n_transforms, -1)
-        rhs = torch.zeros(
-            (n_coefficients, n_transforms, height, width), device=self.basis.device, dtype=torch.complex64
+        if self.sample_weight is not None:
+            noise.mul_(self.sample_weight[:, None, None, :])
+        weighted = (self.weighted_basis[:, None, None, :, None] * noise.permute(1, 2, 0, 3)[None]).reshape(
+            n_transforms, -1
         )
-        for start in range(0, n_timepoints, 16):
-            end = min(start + 16, n_timepoints)
-            images = torch.empty(
-                (end - start, n_transforms, height, width), device=self.basis.device, dtype=torch.complex64
-            )
-            for time in range(start, end):
-                plan.setpts(self.omega[time, 0], self.omega[time, 1])
-                plan.execute(noise[time], out=images[time - start])
-            rhs.add_(torch.einsum('tk,tcyx->kcyx', self.basis[start:end].conj() * self.nufft.scale, images))
-            del images
-        return rhs.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
+        out = torch.empty((n_transforms, height, width), device=self.basis.device, dtype=torch.complex64)
+        plan.execute(weighted, out=out)
+        return out.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
 
     @torch.no_grad()
-    def __call__(self, batch: DelicsFrameBatch) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Consume frames and return augmented targets plus the compressed subspace RHS."""
+    def __call__(
+        self,
+        batch: DelicsFrameBatch,
+        *,
+        augment: bool = True,
+        return_projection: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Consume frames and return targets plus the compressed subspace RHS."""
         frames = batch.pop('frames')
         batch_size, n_timepoints, n_coils, height, width = frames.shape
-        transforms = [_draw_transform((height, width), frames.device) for _ in range(batch_size)]
         targets = {
-            'm0': batch['m0'].clone(),
-            't1': batch['t1'].clone(),
-            't2': batch['t2'].clone(),
-            'mask': batch['mask'].clone(),
+            'm0': batch['m0'].clone() if augment else batch['m0'],
+            't1': batch['t1'].clone() if augment else batch['t1'],
+            't2': batch['t2'].clone() if augment else batch['t2'],
+            'mask': batch['mask'].clone() if augment else batch['mask'],
             'noise_std': batch['noise_std'],
         }
-        multipliers = []
-        for index, transform in enumerate(transforms):
-            # M0 follows the same bilinear warp as the frames, including partially covered boundary pixels.
-            m0 = _warp(batch['m0'][index][None, None], transform)[0, 0]
-            t1, t2, mask = _warp(
-                torch.stack((batch['t1'][index], batch['t2'][index], batch['mask'][index]))[None],
-                transform,
-                nearest=True,
-            )[0]
-            mask = mask.bool()
-            field = batch['bias_field'][index]
-            if mask.any():
-                field = field - field[mask].mean()
-                field = (field / field[mask].abs().max().clamp_min(1e-6)).clamp(-1, 1)
-            else:
-                field = torch.zeros_like(field)
-            multiplier = 1 + batch['bias_strength'][index] * field
-            multipliers.append(multiplier)
-            targets['m0'][index] = m0 * multiplier
-            targets['t1'][index], targets['t2'][index] = t1, t2
-            targets['mask'][index] = mask
-        rhs = torch.zeros(
-            (len(self.basis[0]), batch_size * n_coils, height, width), device=frames.device, dtype=torch.complex64
-        )
+        transforms: list[_Transform] = []
+        multipliers: list[torch.Tensor] = []
+        if augment:
+            transforms = [_draw_transform((height, width), frames.device) for _ in range(batch_size)]
+            for index, transform in enumerate(transforms):
+                # M0 follows the same bilinear warp as the frames, including partially covered boundary pixels.
+                m0 = _warp(batch['m0'][index][None, None], transform)[0, 0]
+                t1, t2, mask = _warp(
+                    torch.stack((batch['t1'][index], batch['t2'][index], batch['mask'][index]))[None],
+                    transform,
+                    nearest=True,
+                )[0]
+                mask = mask.bool()
+                field = batch['bias_field'][index]
+                if mask.any():
+                    field = field - field[mask].mean()
+                    field = (field / field[mask].abs().max().clamp_min(1e-6)).clamp(-1, 1)
+                else:
+                    field = torch.zeros_like(field)
+                multiplier = 1 + batch['bias_strength'][index] * field
+                multipliers.append(multiplier)
+                targets['m0'][index] = m0 * multiplier
+                targets['t1'][index], targets['t2'][index] = t1, t2
+                targets['mask'][index] = mask
+        n_coefficients = len(self.basis[0])
+        shape = (n_coefficients, batch_size * n_coils, height, width)
+        rhs = torch.zeros(shape, device=frames.device, dtype=torch.complex64)
+        projection = torch.zeros(shape, device=frames.device, dtype=torch.complex64) if return_projection else None
         # Bound workspaces to eight frames, without allocating a second full frame batch.
         for start in range(0, n_timepoints, 8):
             end = min(start + 8, n_timepoints)
-            images = torch.empty(
-                (end - start, batch_size, n_coils, height, width), device=frames.device, dtype=torch.complex64
-            )
-            for index, transform in enumerate(transforms):
-                images[:, index] = _warp(frames[index, start:end].to(torch.complex64), transform) * multipliers[index]
+            if augment:
+                images = torch.empty(
+                    (end - start, batch_size, n_coils, height, width), device=frames.device, dtype=torch.complex64
+                )
+                for index, transform in enumerate(transforms):
+                    warped = _warp(frames[index, start:end].to(torch.complex64), transform)
+                    images[:, index] = warped * multipliers[index]
+            else:
+                images = frames[:, start:end].movedim(0, 1).to(torch.complex64)
             images = images.reshape(end - start, batch_size * n_coils, height, width)
+            if projection is not None:
+                projection.add_(torch.einsum('tk,tcyx->kcyx', self.basis[start:end].conj(), images))
             spectrum = torch.fft.fftn(images, s=self.kernel.shape[-2:], dim=(-2, -1))
             spectrum.mul_(self.kernel[start:end, None])
             torch.fft.ifftn(spectrum, dim=(-2, -1), out=spectrum)
@@ -334,7 +353,11 @@ class DelicsFramePreparation:
             rhs.add_(torch.einsum('tk,tcyx->kcyx', self.basis[start:end].conj(), normal))
             del images, spectrum, normal
         del frames
-        rhs = rhs.reshape(len(self.basis[0]), batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
+        rhs = rhs.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
+        if projection is not None:
+            targets['projection'] = (
+                projection.reshape(n_coefficients, batch_size, n_coils, 1, height, width).movedim(1, 0).contiguous()
+            )
         if targets['noise_std'].any():
             rhs.add_(self.noise_rhs(targets['noise_std'], n_coils))
         return rhs, targets

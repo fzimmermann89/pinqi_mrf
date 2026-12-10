@@ -45,21 +45,22 @@ def train_decoder(
         Seed of initialization and sampling.
     """
     model = yaml.safe_load(config.read_text())['model']
+    acq = model['acquisition']
     torch.manual_seed(seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    transform = LogRelaxationTransform(tuple(map(tuple, model['relaxation_bounds'])))
+    transform = LogRelaxationTransform(tuple(map(tuple, acq['relaxation_bounds'])))
     signalmodel = SubspaceLookup(
-        signalmodel=ReleasedDelics(Path(model['reference_dictionary'])),
-        n_subspace_coefficients=model['n_subspace_coefficients'],
+        signalmodel=ReleasedDelics(Path(acq['reference_dictionary'])),
+        n_subspace_coefficients=acq['n_subspace_coefficients'],
         parameter_transform=transform,
-        parameter_ranges=tuple(map(tuple, model['parameter_ranges'])),
-        n_timepoints=model['n_timepoints'],
+        parameter_ranges=tuple(map(tuple, acq['parameter_ranges'])),
+        n_timepoints=acq['n_timepoints'],
     ).to(device)
     basis = signalmodel.pca.compression_matrix.mH
     decoder = BlochDecoder(
         basis.reshape(-1, basis.shape[-1]), transform.bounds, model.get('n_hidden_decoder', (300,))
     ).to(device)
-    lower, upper = torch.tensor(model['parameter_ranges'], device=device)[:, :2].T
+    lower, upper = torch.tensor(acq['parameter_ranges'], device=device)[:, :2].T
 
     def sample(n: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         t1, t2 = (lower + (upper - lower) * torch.rand(n, 2, device=device)).unbind(-1)

@@ -36,8 +36,8 @@ feature-extractor pretraining in this variant.
 | Networks | "One CNN is used for the estimation of one tissue property" | two U-Nets with separate weights |
 | U-Net | 3×3 convolutions, 2×2 max pooling, transposed convolutions, skip concatenation, 54×54 receptive field | three pooling steps, one convolution + batch norm + ReLU per resolution, 64/128/256/512 features, linear 3×3 output; receptive field checked to be 54×54 |
 | Loss | relative difference, eq. (5); code averages over the tissue mask | `mean_mask(abs(prediction - target) / target)`, per network |
-| Optimizer | Adam, learning rate 0.0002, batch size 32, patches of 64×64 | the same; batch = 8 slices × 4 patches |
-| Schedule | 400 epochs, constant for 200, then linear decay to zero | the same over `trainer.max_epochs` |
+| Optimizer | Adam, learning rate 0.0002, batch size 32, patches of 64×64 | the same; batch = 2 slices × 16 patches (`LOO320-case000.yaml`) |
+| Schedule | 400 epochs, constant for 200, then linear decay to zero | 100 epochs (`LOO320-case000.yaml`), constant for first half then linear decay |
 | Initialization | Gaussian, mean 0, standard deviation 0.02 | the same; batch-norm weights N(1, 0.02), biases 0 (code) |
 | Augmentation | none in the paper; four flip combinations in the code | random left-right and up-down flips per patch |
 | Output | linear, unbounded | the same; maps are neither clipped nor projected on the dictionary range |
@@ -65,24 +65,23 @@ is averaged over mask voxels; flips.
    voxel are scaled to unit norm, i.e. the energy inside the subspace. The author's own SVD
    script uses no normalization at all. This is a deviation the data do not force; the time
    series energy could be accumulated during gridding if exact agreement is wanted.
-5. **Training inputs from coil frames.** Training slices are the cached coil frames. Each is
-   encoded with the explicit forward NUFFT, complex white noise is added in k-space with the
-   RMS drawn by the shared dataset (`frame_noise`), and the result goes through the same
-   adjoint path as the evaluation data. The inherited `DelicsFramePreparation` (per-frame
-   Toeplitz normal operator, affine and bias-field augmentation) is **not** used. The original
-   trained on acquired data with a fixed noise level.
-6. **Patches.** Four random 64×64 patches per slice with more than 1 % mask voxels, instead of
-   a 32-pixel grid. One epoch is one pass over the training slices: with about 40 valid slices
-   per subject, 400 epochs give about 18 000 updates; my rough estimate for the original is
-   58 000. `patches_per_slice` and `max_epochs` were not tuned.
+5. **Training inputs from coil frames.** Training slices are the cached coil frames of the
+   13 training subjects. By default (`use_toeplitz=True`), `DelicsFramePreparation(..., augment=False)`
+   computes the DCF-weighted Toeplitz adjoint plus batched cuFINUFFT white noise; setting
+   `use_toeplitz=False` uses explicit forward/adjoint NUFFTs. Geometric and bias-field
+   augmentation are not applied. The dominant eigenvector in `_features_from_coils` is
+   phase-anchored (`dominant * sgn(dominant[..., :1]).conj()`) for batch-independent CSM phase.
+6. **Patches.** 16 random 64×64 patches per slice across 2 slices (`32` patches/step) with
+   more than 1 % mask voxels, over 100 epochs in `LOO320-case000.yaml`.
 7. **Targets and mask.** Targets are the matched DELICS reference maps, limited to the
    dictionary range (0.02–5 s, 0.01–4 s) to keep the relative loss finite. Loss and reporting
    mask are the parameter mask of the experiment (tissue above 10 % of the reference M0 P99).
-8. **Checkpoint.** Only `last.ckpt` is written. Held-out metrics are logged every ten epochs
-   and select nothing.
+8. **Checkpoint.** `save_top_k=1, save_last=True` writes the latest epoch and `last.ckpt`.
+   Held-out metrics are logged every 5 epochs (`check_val_every_n_epoch: 5`) with cached
+   features and select nothing.
 
-Not used: Toeplitz operators, CG or any iterative reconstruction, PINQI networks, EMA, weight
-decay, gradient clipping, phase alignment, learned or refined sensitivities.
+Not used: CG or any iterative reconstruction, PINQI networks, EMA, weight decay, learned or
+refined sensitivities. Norm gradient clipping (`1.0`) is enabled in `LOO320-case000.yaml`.
 `mr2.nn.nets.UNet` is not used because its residual and attention blocks are not the
 published network.
 

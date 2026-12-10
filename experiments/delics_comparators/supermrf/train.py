@@ -32,7 +32,13 @@ class SuperMRFCLI(LightningCLI):
         config.trainer.logger = WandbLogger(project=config.project, name=config.run_name, save_dir='logs')
         config.trainer.callbacks = [
             LearningRateMonitor(logging_interval='epoch'),
-            ModelCheckpoint(dirpath=str(run_dir), save_top_k=0, save_last=True),
+            ModelCheckpoint(
+                dirpath=str(run_dir),
+                save_top_k=1,
+                save_last=True,
+                save_on_train_epoch_end=True,
+                enable_version_counter=False,
+            ),
         ]
 
 

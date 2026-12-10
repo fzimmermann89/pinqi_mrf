@@ -334,7 +334,11 @@ def test_project_parameters_clamps_to_model_support() -> None:
 def test_pinqi_supports_map_and_image_parameter_priors(monkeypatch: pytest.MonkeyPatch, parameter_prior: str) -> None:
     """PINQI supports both priors with spatial and per-mode regularization starting at 1.0x."""
     monkeypatch.setattr(torch, 'compile', lambda module: module)
-    monkeypatch.setattr(torch._dynamo.config, 'disable', True)
+    with torch._dynamo.config.patch(disable=True):
+        _run_pinqi_prior_check(parameter_prior)
+
+
+def _run_pinqi_prior_check(parameter_prior: str) -> None:
     torch.manual_seed(0)
     ranges = ((-0.5, 0.5, 4), (-0.5, 0.5, 4))
     signalmodel = SubspaceLookup(
@@ -414,3 +418,95 @@ def test_mode_lambdas_use_scalar_optimizer_group(monkeypatch: pytest.MonkeyPatch
     assert module.pinqi.mode_lambdas_raw is not None
     assert any(p is module.pinqi.mode_lambdas_raw for p in scalar_group['params'])
     assert scalar_group['weight_decay'] == 0.0
+
+
+def test_reconstruct_full_kspace_caches_fixed_inputs_and_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validation caching reuses RHS, CSM, and baseline across epochs and skips caching when cache_key is None."""
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    module = create_small_finetune_module()
+    coil_rhs = torch.randn(1, 2, 2, 1, 8, 8, dtype=torch.complex64)
+    csm = torch.ones(1, 2, 1, 8, 8, dtype=torch.complex64)
+    base_params = (
+        torch.ones(1, 1, 1, 8, 8, dtype=torch.complex64),
+        torch.zeros(1, 1, 1, 8, 8),
+        torch.zeros(1, 1, 1, 8, 8),
+    )
+    pred_params = (
+        2 * torch.ones(1, 1, 1, 8, 8, dtype=torch.complex64),
+        0.1 * torch.ones(1, 1, 1, 8, 8),
+        -0.1 * torch.ones(1, 1, 1, 8, 8),
+    )
+    calls = {'fixed': 0, 'forward': 0}
+
+    def fake_fixed(_kspace: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        calls['fixed'] += 1
+        return (coil_rhs, csm, *base_params)
+
+    def fake_forward(
+        *_args: object, **_kwargs: object
+    ) -> tuple[list[torch.Tensor], list[tuple[torch.Tensor, ...]], torch.Tensor]:
+        calls['forward'] += 1
+        return [], [pred_params], csm
+
+    monkeypatch.setattr(module, '_fixed_full_kspace_inputs', fake_fixed)
+    monkeypatch.setattr(module, 'forward', fake_forward)
+
+    kspace = torch.zeros(1, 2, 2, 1, 8, dtype=torch.complex64)
+    module.reconstruct_full_kspace(kspace)
+    assert not module._val_cache
+    p1, b1 = module.reconstruct_full_kspace(kspace, cache_key=(0, 0))
+    p2, b2 = module.reconstruct_full_kspace(kspace, cache_key=(0, 0))
+
+    assert calls == {'fixed': 2, 'forward': 3}
+    for a, b in zip(b1, b2, strict=True):
+        torch.testing.assert_close(a, b)
+    for a, b in zip(p1, p2, strict=True):
+        torch.testing.assert_close(a, b)
+    module.teardown('fit')
+    assert not module._val_cache
+
+
+def test_initial_match_matches_normalized_dot_product(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simplified PINQI._initial_match matches brute-force normalized dictionary lookup."""
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    module = create_small_finetune_module()
+    pinqi = module.pinqi
+    ddm = pinqi.nonlinear_solver
+    torch.manual_seed(0)
+    image = torch.randn(1, ddm.y.shape[0], 1, 1, 4, 4, dtype=torch.complex64)
+
+    params, fitted = pinqi._initial_match(image)
+
+    flat = image.swapaxes(0, 1).flatten(1).mT
+    scores = (flat @ ddm.y.conj()).abs()
+    expected_idx = scores.argmax(dim=1)
+    expected_atom = ddm.y[:, expected_idx].mT
+    expected_m0 = ((expected_atom.conj() * flat).sum(1) / ddm.norm_y[expected_idx]).reshape(1, 1, 1, 4, 4)
+    torch.testing.assert_close(params[0], expected_m0)
+    for param, grid in zip(params[1:], ddm.x, strict=True):
+        torch.testing.assert_close(param, grid[expected_idx].reshape(1, 1, 1, 4, 4))
+    assert fitted.shape == image.shape
+
+
+def test_modl_unet_denoiser_forward() -> None:
+    """SubspaceMoDL with denoiser='unet' runs the per-coefficient U-Net and preserves shape."""
+    import sys
+    from pathlib import Path
+
+    modl_dir = str(Path(__file__).resolve().parents[1] / 'experiments' / 'delics_comparators' / 'modl')
+    if modl_dir not in sys.path:
+        sys.path.insert(0, modl_dir)
+    from subspace_modl import SubspaceMoDL
+
+    model = SubspaceMoDL(
+        n_channels=4,
+        n_iterations=2,
+        cg_iterations=2,
+        denoiser='unet',
+        unet_features=(8, 16),
+    )
+    adjoint = torch.randn(1, 2, 1, 1, 16, 16, dtype=torch.complex64)
+    identity = mr2.operators.IdentityOp()
+    out = model(adjoint, identity)
+    assert out.shape == adjoint.shape
+    assert torch.isfinite(torch.view_as_real(out)).all()

@@ -143,11 +143,12 @@ class PinqiLightningCLI(LightningCLI):
             )
         else:
             checkpoint_callback = ModelCheckpoint(
-                save_top_k=0,
+                save_top_k=1,
                 dirpath=str(run_dir),
                 filename='{epoch:02d}',
-                save_last=True,
+                save_last='link',
                 save_on_train_epoch_end=True,
+                enable_version_counter=False,
             )
         callbacks = getattr(config.trainer, 'callbacks', None)
         if callbacks is None:

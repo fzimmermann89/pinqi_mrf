@@ -217,14 +217,6 @@ class PINQI(torch.nn.Module):
             grid_shape[parameter_idx] = grid.numel()
             broadcasted_grids.append(grid.reshape(grid_shape))
         self.nonlinear_solver.append(torch.tensor(1.0 + 0j), *broadcasted_grids)
-        self.initial_match: mr2.operators.DictionaryMatchOp | None = None
-        if parameter_prior == 'map' and use_parameter_net:
-            self.initial_match = mr2.operators.DictionaryMatchOp(
-                self.signalmodel,
-                index_of_scaling_parameter=0,
-                batch_size=nonlinear_solver_batch_size,
-            )
-            self.initial_match.append(torch.tensor(1.0 + 0j), *broadcasted_grids)
         prior_weight_scale = [self.nonlinear_solver.norm_y.square().mean().real]
         prior_weight_scale.extend(
             partial.abs().square().sum(dim=0).mean().real for partial in self.nonlinear_solver.partials
@@ -410,6 +402,24 @@ class PINQI(torch.nn.Module):
         )
         return (m0, *quantitative)
 
+    @torch.no_grad()
+    def _initial_match(self, image: torch.Tensor) -> tuple[ParameterTuple, torch.Tensor]:
+        """Unregularized dictionary lookup reusing nonlinear_solver's unit-normalized dictionary."""
+        ddm = self.nonlinear_solver
+        signal = image.swapaxes(0, 1).flatten(1).mT
+        dtype = torch.result_type(signal, ddm.y)
+        signal = signal.to(dtype)
+        dictionary = ddm.y.to(dtype)
+        idx = torch.cat([(chunk @ dictionary.conj()).abs().argmax(dim=1) for chunk in signal.split(ddm.batch_size)])
+        atom = dictionary[:, idx].mT
+        norm_y = ddm.norm_y[idx].to(dtype.to_real())
+        m0 = (atom.conj() * signal).sum(1) / norm_y
+        batch_shape = image.shape[0:1] + image.shape[2:]
+        params = self.project_parameters((m0.reshape(batch_shape), *(x_k[idx].reshape(batch_shape) for x_k in ddm.x)))
+        fitted_signal = (params[0].reshape(-1) * norm_y)[:, None] * atom
+        fitted_signal = fitted_signal.mT.reshape(image.swapaxes(0, 1).shape).swapaxes(0, 1)
+        return params, fitted_signal
+
     def _signal_from_parameters(self, parameters: ParameterTuple) -> torch.Tensor:
         """Synthesize feedback from the subspace lookup signal model."""
         return self.signalmodel(*parameters)[0].swapaxes(0, 1)
@@ -471,10 +481,9 @@ class PINQI(torch.nn.Module):
             coil_rhs = coil_rhs * mr2.utils.unsqueeze_at(input_scale, dim=1, n=coil_rhs.ndim - 1)
             rhs = rhs * mr2.utils.unsqueeze_at(input_scale, dim=1, n=rhs.ndim - 1)
             images = [image * mr2.utils.unsqueeze_at(input_scale, dim=1, n=image.ndim - 1) for image in images]
-        if self.initial_match is not None:
-            with torch.no_grad():
-                previous = self.project_parameters(self.initial_match(images[-1].swapaxes(0, 1)))
-                signal = self._signal_from_parameters(previous) if self.use_signal_feedback else images[-1]
+        if self.config.parameter_prior == 'map' and self.use_parameter_net:
+            previous, initial_signal = self._initial_match(images[-1])
+            signal = initial_signal if self.use_signal_feedback else images[-1]
         else:
             previous, signal = None, images[-1]
         parameters: list[ParameterTuple] = []

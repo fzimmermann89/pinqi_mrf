@@ -48,9 +48,9 @@ up/downsampling, scale-shift normalization and four-head attention at the three 
 
 - **Encoding.** `mrf_processing/utils_acquisition2d.py` transforms every coefficient image to all k-space samples
   with an explicit NUFFT, applies the temporal basis in k-space, and multiplies the data by the density compensation
-  inside the adjoint. Its CG therefore applies `ρ·u + Aᴴ W A u` with one forward and one adjoint NUFFT per iteration;
-  neither paper nor code uses a Toeplitz or Gram kernel. `RadialSubspaceEncoding` in [model.py](model.py) does the
-  same with MR2: one NUFFT over all 320 spokes, basis in k-space, weighted adjoint, no kernel, no operator rescaling.
+  inside the adjoint. `RadialSubspaceEncoding` in [model.py](model.py) implements the same weighted adjoint and, by
+  default (`use_toeplitz=True`), accelerates the CG normal products `Aᴴ W A u` via MR2's DCF-weighted subspace Toeplitz
+  Gram (`~2.8e-4` relative error vs explicit NUFFT); set `use_toeplitz=False` for explicit NUFFTs inside CG.
 - **Training targets.** The paper estimates reference coefficient images from reference maps with the Bloch model;
   the released `get_tsmis_reference_from_qmaps` builds them as dictionary signal times complex proton density.
   [prepare.py](prepare.py) does the same: dictionary signal of the reference T1 and T2 times a complex density.
@@ -81,7 +81,7 @@ up/downsampling, scale-shift normalization and four-head attention at the three 
   on 32×32, 16×16 and 8×8 features (paper: 28, 14, 7).
 - **Intensity normalization.** The authors divide by a hand-set constant equal to the 95th percentile of all
   absolute real and imaginary entries of their reference images. The same statistic is computed per fold from the
-  nine training subjects, stored in the checkpoint, and applied to the prior samples and the measured data.
+  13 training subjects, stored in the checkpoint, and applied to the prior samples and the measured data.
 - **Bloch projection.** `DICT-MATCH` is the exhaustive `DictionaryMatchOp` over the shared 360×220 dictionary, and
   `z` is the matched atom times its least-squares complex scale. The authors' matcher is likewise exhaustive.
 - **Precision.** The authors convert the U-Net to float16 with the OpenAI mixed-precision trainer. Here training
@@ -93,8 +93,9 @@ up/downsampling, scale-shift normalization and four-head attention at the three 
   with the model's before training; evaluation refuses training subjects (and, with `--tuning`, held-out ones) and
   rejects nonfinite MAE or SSIM. An unavailable HFEN is recorded as NaN.
 
-Nothing of PINQI enters the comparator: no Toeplitz kernel, operator-norm scaling, phase normalization, learned
-component or frame augmentation. The inherited `SupervisedModule`/`DelicsFramePreparation` path is not used.
+Nothing of PINQI enters the comparator: no operator-norm scaling, phase normalization, learned
+component or frame augmentation (`use_toeplitz=True` only accelerates CG normal products during sampling).
+The inherited `SupervisedModule`/`DelicsFramePreparation` path is not used.
 
 ## Ambiguities resolved from the author code
 
@@ -113,7 +114,7 @@ component or frame augmentation. The inherited `SupervisedModule`/`DelicsFramePr
 
 - Canonical snapshot source on `PYTHONPATH` (`pinqi_mrf` with `BaseModule`, `DelicsRadialDataset`), the author
   checkout, and this folder's parent.
-- Frame cache `<frames>/<case>-t352-c8.h5` from `experiments/delics/preparation/prepare.py` for all ten subjects; its
+- Frame cache `<frames>/<case>-t352-c8.h5` from `experiments/delics/preparation/prepare.py` for all 14 subjects; its
   `frames`, `t1` and `t2` are read.
 - Radial cache `<radial>/delics_radial_<case>.h5` (k-space, masks, reference maps) for evaluation.
 - `dictionary-two.mat` as in the PINQI fold configurations.
@@ -127,9 +128,9 @@ cd $REPO/experiments/delics_comparators/diph
 
 # 1. Once for all folds: synthesized reference coefficient images of every subject. No network is built.
 python -m diph.prepare --config LOO320-case000.yaml --frame-folder $FRAMES --output $TARGETS \
-    --case-ids case000 case001 case002 case003 case004 case005 case006 case007 case008 case009
+    --case-ids case000 case001 case002 case003 case004 case005 case006 case007 case008 case009 case100 case101 case200 case201
 
-# 2. Per fold: train the prior on nine subjects. Other folds override the two case lists and output folders.
+# 2. Per fold: train the prior on 13 subjects. Other folds override the two case lists and output folders.
 python -m diph.train fit -c LOO320-case000.yaml --data.folder $TARGETS --trainer.default_root_dir runs/DIPH320-case000
 CKPT=runs/DIPH320-case000/lightning_logs/version_0/checkpoints/last.ckpt
 

@@ -49,23 +49,18 @@ def temporal_basis(module: BaseModule) -> torch.Tensor:
 
 
 class RadialSubspaceEncoding:
-    """Explicit radial subspace encoding with a density-weighted adjoint.
+    """Radial subspace encoding with a density-weighted adjoint and optional Toeplitz Gram.
 
     As in the released ``NUFFT_Pytorch``, every coefficient image is transformed to all
     samples of the acquisition and the temporal basis is applied in k-space; the adjoint
-    multiplies the data by the density compensation first. No Gram kernel is formed.
+    multiplies the data by the density compensation first. When ``use_toeplitz=True``, a
+    density-weighted subspace Toeplitz Gram accelerates CG normal-equation products.
     Coil images have dimensions batch, coefficient, coil, 1, y, x and k-space has
     dimensions batch, coil, 1, time, readout.
     """
 
-    def __init__(self, module: BaseModule) -> None:
-        """Collect all spokes of the DELICS trajectory in one non-uniform transform.
-
-        Parameters
-        ----------
-        module
-            Canonical module on the target device, defining trajectory, basis and matrix size.
-        """
+    def __init__(self, module: BaseModule, *, use_toeplitz: bool = True) -> None:
+        """Collect all spokes of the DELICS trajectory in one non-uniform transform."""
         acquisition = module.acquisition.to(module.device)
         trajectory = acquisition.trajectory
         n_timepoints = module.signalmodel.n_timepoints
@@ -82,6 +77,15 @@ class RadialSubspaceEncoding:
         self.basis = temporal_basis(module)
         # Analytical radial ramp, normalized to unit mean over the readout.
         self.dcf = acquisition.dcf.data
+        self.weighted_gram: mr2.operators.LinearOperator | None = None
+        if use_toeplitz:
+            frame_nufft = mr2.operators.NonUniformFastFourierOp(
+                direction=(-2, -1),
+                recon_matrix=module.matrix_size,
+                encoding_matrix=module.matrix_size,
+                traj=trajectory,
+            )
+            self.weighted_gram = frame_nufft.toeplitz(weight=self.dcf, subspace=module.signalmodel.pca, subspace_dim=1)
 
     def forward(self, coil_images: torch.Tensor) -> torch.Tensor:
         """Sample coil coefficient images on the spoke of each echo."""
@@ -101,7 +105,7 @@ class DiphModule(BaseModule):
 
     The canonical base class supplies the trajectory, temporal basis, initial sensitivity
     estimate, discrete dictionary and evaluation metrics. Its PINQI networks are discarded
-    and its Toeplitz operators are never set up; the inherited ``forward`` is not usable.
+    and the inherited ``forward`` is not usable.
     """
 
     scale: torch.Tensor
@@ -122,6 +126,7 @@ class DiphModule(BaseModule):
         cg_iterations: int = 5,
         cg_tolerance: float = 1e-5,
         half_precision: bool = True,
+        use_toeplitz: bool = True,
         **kwargs: object,
     ) -> None:
         """Initialize the denoiser with the published architecture and sampling parameters.
@@ -156,6 +161,8 @@ class DiphModule(BaseModule):
             CG residual tolerance relative to the norm of the right-hand side.
         half_precision
             Evaluate the denoiser under float16 autocast on CUDA during sampling.
+        use_toeplitz
+            Use a density-weighted subspace Toeplitz Gram for CG normal-equation products during sampling.
         **kwargs
             Acquisition, dictionary and matching arguments of the canonical base module.
         """
@@ -178,6 +185,7 @@ class DiphModule(BaseModule):
                 'cg_iterations': cg_iterations,
                 'cg_tolerance': cg_tolerance,
                 'half_precision': half_precision,
+                'use_toeplitz': use_toeplitz,
             }
         )
         del self.pinqi, self.pinqi_ema
@@ -246,8 +254,8 @@ class DiphModule(BaseModule):
         return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
 
     def setup_encoding(self) -> None:
-        """Create the explicit encoding operator on the current device, outside timed inference."""
-        self.encoding = RadialSubspaceEncoding(self)
+        """Create the encoding operator on the current device, outside timed inference."""
+        self.encoding = RadialSubspaceEncoding(self, use_toeplitz=self.hparams.use_toeplitz)
 
     @torch.no_grad()
     def reconstruct(self, kspace: torch.Tensor, generator: torch.Generator | None = None) -> ParameterTuple:
@@ -274,6 +282,8 @@ class DiphModule(BaseModule):
         sensitivity = mr2.operators.SensitivityOp(csm[:, None])
 
         def weighted_normal(images: torch.Tensor) -> torch.Tensor:
+            if encoding.weighted_gram is not None:
+                return sensitivity.H(encoding.weighted_gram(sensitivity(images)[0])[0])[0]
             return sensitivity.H(encoding.adjoint(encoding.forward(sensitivity(images)[0])))[0]
 
         # All iterates live in the normalized intensity units of the denoiser.

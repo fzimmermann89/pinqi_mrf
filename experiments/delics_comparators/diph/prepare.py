@@ -8,7 +8,6 @@ is independent of the fold; only training subjects of a fold are read during tra
 """
 
 import argparse
-import inspect
 from pathlib import Path
 
 import h5py
@@ -34,7 +33,7 @@ def prepare_case(module: BaseModule, frames_path: Path, output: Path) -> None:
     output
         Destination with ``coefficients`` (slice, coefficient, y, x), ``slice_index`` and ``basis``.
     """
-    encoding = RadialSubspaceEncoding(module)
+    encoding = RadialSubspaceEncoding(module, use_toeplitz=False)
     basis = temporal_basis(module)
     # One spoke per frame: the radial samples from which the evaluation inputs are derived.
     frame_nufft = mr2.operators.NonUniformFastFourierOp(
@@ -91,8 +90,7 @@ def main() -> None:
     arguments = parser.parse_args()
     config = yaml.safe_load(arguments.config.read_text())['model']
     # Only the canonical acquisition and dictionary arguments; no diffusion network is built.
-    shared = inspect.signature(BaseModule.__init__).parameters
-    module = BaseModule(**{key: value for key, value in config.items() if key in shared})
+    module = BaseModule(acquisition=config['acquisition'], pinqi=config.get('pinqi', {}), csm=config.get('csm', {}))
     module = module.to(arguments.device)
     arguments.output.mkdir(parents=True, exist_ok=True)
     for case in arguments.case_ids:

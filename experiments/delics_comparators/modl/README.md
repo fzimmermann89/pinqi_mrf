@@ -5,11 +5,10 @@ complex subspace coefficient images from radial k-space; the ordinary discrete
 dictionary matcher of the CG row turns them into maps. Network and training see no
 signal model, fit or relaxation map.
 
-This revision follows the published recipe. The earlier commit `ac0328b` holds a
-different, PINQI-matched image-only control (PINQI U-Net per coefficient, four
-iterations, phase and scale normalization, Toeplitz Gram, PINQI optimizer and weight
-average). It is an internal ablation, not the published method, and is not kept as a
-second mode here.
+This revision defaults to the published 5-layer residual CNN (`denoiser='cnn'`), and also
+exposes an optional per-coefficient PINQI image-space U-Net (`denoiser='unet'`, `mr2.nn.nets.UNet`
+with `n_features=(48, 64, 96, 128)`, `attention_depths=()`, `cond_dim=0`, no iteration conditioning)
+and a `use_toeplitz` flag (default `True`; `False` falls back to explicit NUFFTs).
 
 ## Source and provenance
 
@@ -32,7 +31,7 @@ second mode here.
 | Start | `x_0 = A^H b` enters the first denoiser (P Fig. 1b, 1c; C `dc0 = atb`). The text also says "initialized with `z_0 = 0`", which would skip the first denoiser. | `x_0 = A^H b`, as in figure and code |
 | Denoiser | `D_w = I + N_w`; `N_w` has 5 layers of 3x3 convolution without bias, 64 filters, batch normalization in every layer, ReLU in all but the last (P Sec. III-D, Table I; C) | same; with two channels the count is the paper's 113,929 |
 | Sharing | one `D_w` and one trainable `λ` in all iterations (P) | same |
-| `λ` | unconstrained scalar, initial value 0.05 (C) | same |
+| `λ` | unconstrained scalar, initial value 0.05 (C) | strictly positive via `softplus`, initial value 0.05 |
 | Iterations | `K = 10` (P) | same |
 | CG | at most 10 iterations from zero, stop at squared residual 1e-10 (C) | at most 10 iterations from zero, relative residual 1e-5 |
 | Gradient through CG | second CG solve with the same operator (P Eq. 17); C differentiates through the loop | `mr2.operators.ConjugateGradientOp` with implicit backward, i.e. P Eq. 17 |
@@ -44,13 +43,13 @@ second mode here.
 ## Adaptations required by DELICS
 
 1. **Encoding.** `A` is sensitivity weighting, expansion of the coefficients in the
-   common temporal basis, and a radial NUFFT of each of the 320 echoes. `A^H A` applies a
-   forward and an adjoint `mr2.operators.NonUniformFastFourierOp` explicitly in every CG
-   iteration. No Toeplitz kernel, density compensation or preconditioner is used.
-   For speed the NUFFT is evaluated once per coefficient image on all 320 spokes and the
-   spokes are then mixed with the basis. This only exchanges a sum and a linear
-   transform, and agrees with the echo-by-echo NUFFT to 2e-7. The echo-by-echo form
-   costs about 4 s per application of `A^H A` in MR2, the form used here 0.07 s.
+   common temporal basis, and a radial NUFFT of each of the 320 echoes. By default
+   (`use_toeplitz=True`), training data synthesis uses `DelicsFramePreparation` (per-frame
+   Toeplitz normal + batched cuFINUFFT white noise) and the inner normal operator `A^H A`
+   inside CG uses MR2's subspace Toeplitz Gram operator (`~2.8e-4` relative error vs explicit
+   `E^H E`, ~12x faster). Setting `use_toeplitz=False` switches both to explicit NUFFTs.
+   No density compensation or preconditioner is used. Monitoring validation runs periodically
+   with cached `A^H b` and CSM.
 2. **Operator scale.** The paper's Cartesian `A` has norm at most one. The radial
    encoding is divided by its largest singular value (20 power iterations at setup, one
    constant for all data) so that `λ = 0.05` and the amplitude of `A^H b` have the
@@ -63,8 +62,9 @@ second mode here.
    maps come from the undersampled input by the shared estimator of the CG and PINQI
    rows (dominant coefficient combination, Inati). The code repeats that estimator in
    `MoDLModule.estimate_csm`; equality with `BaseModule.estimate_initial_csm` was checked.
-5. **Training data.** Cached full-acquisition coil frames of the nine training subjects.
-   Input: explicit radial NUFFT of each of the first 320 frames plus white complex noise.
+5. **Training data.** Cached full-acquisition coil frames of the 13 training subjects.
+   Input: Toeplitz frame-normal + batched cuFINUFFT white noise (`use_toeplitz=True`,
+   default) or explicit radial NUFFT of the first 320 frames + white noise (`use_toeplitz=False`).
    Target: the same frames projected on the temporal basis and combined by least squares
    with the maps estimated for that input. One set of maps for operator and target gives
    both one phase and intensity gauge; the target inherits errors of the maps.
@@ -79,11 +79,12 @@ learning-rate schedule, weight average. Data keep the global scale of the caches
 
 - Epochs of the two stages are not in the paper; the values above are read from the
   author code and a directory name in it.
-- Weight initialization and batch-normalization momentum are PyTorch defaults.
+- Weight initialization uses PyTorch defaults; CNN `BatchNorm2d` uses `momentum=0.01` to avoid
+  running-statistics jitter across `K=10` shared iterations at batch size 1.
 - With ten CG iterations the solve is not converged to the tolerance, so the implicit
   gradient is approximate, as in the paper when CG is truncated.
-- `λ` is unconstrained as published. A non-positive value would make the system
-  indefinite; `train/lambda` is logged.
+- `λ` is parameterized through `softplus` (initial 0.05) so the normal system stays positive
+  definite; `train/lambda` is logged.
 
 ## Inputs
 
@@ -114,10 +115,12 @@ python -u $MODL/evaluate.py case000 <radial folder> checkpoints/MoDL-case000/las
 Other folds change `train_case_ids`, `val_case_ids` and the checkpoint directories.
 
 Training: `SupervisedDataModule` (frame cache, batch size 1) →
-`MoDLModule.on_after_batch_transfer` (explicit NUFFT, noise, projection) →
-`MoDLModule.forward` (adjoint, sensitivity maps, `SubspaceMoDL`) → squared error.
-There is no validation step, and only `last.ckpt` is written. Stage 2 refuses a stage-1
-checkpoint with other training cases; resuming with `--ckpt_path` does not reread it.
+`MoDLModule.on_after_batch_transfer` (Toeplitz + batched cuFINUFFT or explicit NUFFT, noise,
+projection) → `MoDLModule.training_step` (sensitivity maps, `SubspaceMoDL`) → squared error.
+Monitoring validation runs every `check_val_every_n_epoch` epochs without selecting checkpoints;
+`ModelCheckpoint(save_top_k=1, save_last=True, enable_version_counter=False)` writes the latest
+epoch and `last.ckpt`. Stage 2 refuses a stage-1 checkpoint with other training cases; resuming
+with `--ckpt_path` does not reread it.
 
 Inference: `MoDLModule.reconstruct(kspace)` → coefficient images →
 `BaselineReconstruction(...).dictionary_match`, constructed as for the CG row.

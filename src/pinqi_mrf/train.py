@@ -152,6 +152,7 @@ class BaseModule(pl.LightningModule):
         self.subspace_gram: SubspaceNonUniformFastFourierOpGramOp | None = None
         self.subspace_gram_scale: torch.Tensor | None = None
         self.noise_sampler: WhiteKspaceSubspaceRhsNoiseSampler | None = None
+        self._val_cache: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
 
     def on_save_checkpoint(self, checkpoint: dict[str, object]) -> None:
         """Omit runtime acquisition caches from saved checkpoints."""
@@ -183,6 +184,11 @@ class BaseModule(pl.LightningModule):
         gc.collect()
         torch.cuda.empty_cache()
         self.setup_acquisition()
+
+    def teardown(self, stage: str) -> None:
+        """Release cached fixed validation inputs."""
+        _ = stage
+        self._val_cache.clear()
 
     def on_validation_epoch_start(self) -> None:
         """Reset validation figure buffers at the start of each validation epoch."""
@@ -516,11 +522,8 @@ class BaseModule(pl.LightningModule):
             'time coeff, batch time coil z y x -> batch coeff coil z y x',
         )
 
-    def reconstruct_full_kspace(
-        self,
-        kspace: torch.Tensor,
-    ) -> tuple[ParameterTuple, ParameterTuple]:
-        """Reconstruct PINQI and baseline parameter maps from full k-space."""
+    def _fixed_full_kspace_inputs(self, kspace: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Compute weight-independent validation RHS, initial CSM, and baseline maps."""
         if self.subspace_gram is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
         acquisition = self.acquisition.to(self.device)
@@ -537,9 +540,33 @@ class BaseModule(pl.LightningModule):
         coil_rhs, csm_initial = self.compress_coils(coil_rhs, self.estimate_initial_csm(coil_rhs))
         rhs, normal_op = PINQI.get_normal_equations(coil_rhs, csm_initial, self.subspace_gram)
         rhs, normal_op = PINQI.scale_linear_system(rhs, normal_op, self.subspace_gram_scale)
-        _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
         baseline_parameters = self.baseline(rhs, normal_op)
-        return parameters[-1], baseline_parameters
+        return (coil_rhs, csm_initial, *baseline_parameters)
+
+    def _cached_val(
+        self,
+        cache_key: tuple[int, int] | None,
+        compute: Callable[[], tuple[torch.Tensor, ...]],
+    ) -> tuple[torch.Tensor, ...]:
+        """Return cached CPU validation tensors moved to device, computing once on miss."""
+        cached = self._val_cache.get(cache_key) if cache_key is not None else None
+        if cached is None:
+            computed = compute()
+            if cache_key is not None:
+                self._val_cache[cache_key] = tuple(tensor.detach().cpu() for tensor in computed)
+            return computed
+        return tuple(tensor.to(self.device) for tensor in cached)
+
+    def reconstruct_full_kspace(
+        self,
+        kspace: torch.Tensor,
+        *,
+        cache_key: tuple[int, int] | None = None,
+    ) -> tuple[ParameterTuple, ParameterTuple]:
+        """Reconstruct PINQI and baseline parameter maps from full k-space."""
+        coil_rhs, csm_initial, *baseline = self._cached_val(cache_key, lambda: self._fixed_full_kspace_inputs(kspace))
+        _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial, final_parameters_only=True)
+        return parameters[-1], tuple(baseline)
 
     def on_validation_epoch_end(self) -> None:
         """Log validation images to W&B."""
@@ -791,7 +818,9 @@ class BaseModule(pl.LightningModule):
         dataloader_idx: int,
     ) -> None:
         """Run one full-k-space validation step."""
-        prediction_parameters, baseline_parameters = self.reconstruct_full_kspace(batch['kspace'])
+        prediction_parameters, baseline_parameters = self.reconstruct_full_kspace(
+            batch['kspace'], cache_key=(dataloader_idx, batch_idx)
+        )
         mask = batch['mask'].to(self.device).bool()
         prefix = f'val_{dataloader_idx}'
         result = self.evaluate_parameter_validation(

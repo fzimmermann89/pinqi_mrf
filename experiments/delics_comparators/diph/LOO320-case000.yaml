@@ -3,7 +3,7 @@
 seed_everything: 42
 data:
   folder: data/delics/diph-t320-k10
-  train_case_ids: [case001, case002, case003, case004, case005, case006, case007, case008, case009]
+  train_case_ids: [case001, case002, case003, case004, case005, case006, case007, case008, case009, case100, case101, case200, case201]
   val_case_ids: [case000]
   batch_size: 32
   num_workers: 0

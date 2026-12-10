@@ -161,7 +161,7 @@ class SupervisedModule(BaseModule):
 
     def teardown(self, stage: str) -> None:
         """Release native plans before interpreter and CUDA shutdown."""
-        _ = stage
+        super().teardown(stage)
         if self._frame_preparation is not None:
             self._frame_preparation.close()
             self._frame_preparation = None
@@ -179,7 +179,7 @@ class SupervisedModule(BaseModule):
         (coil_coefficients,) = mr2.operators.SensitivityOp(batch['csm'][:, None])(coefficients)
         (rhs,) = self.subspace_gram(coil_coefficients)
         if batch['noise_std'].any():
-            rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1], source='brainweb'))
+            rhs.add_(self._frame_preparation.noise_rhs(batch['noise_std'], batch['csm'].shape[1]))
         return self.compress_coils(rhs, batch['csm'])
 
     def training_step(self, batch: SupervisedBatch, _batch_idx: int) -> torch.Tensor:
@@ -213,7 +213,7 @@ class SupervisedModule(BaseModule):
 
     def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int, dataloader_idx: int) -> None:
         """Report unrestricted errors as primary metrics and clipped errors separately."""
-        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'])
+        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'], cache_key=(dataloader_idx, batch_idx))
         mask = batch['mask'].to(self.device).bool()
         prefix = f'val_{dataloader_idx}'
         for clipped, metric_prefix in [(False, prefix), (True, f'{prefix}_clipped')]:
@@ -434,7 +434,7 @@ class SupervisedDataModule(DataModule):
             multiprocessing_context='spawn' if num_workers else None,
             persistent_workers=num_workers > 0,
             prefetch_factor=2 if num_workers else None,
-            timeout=120 if num_workers else 0,
+            timeout=300 if num_workers else 0,
         )
 
     def train_dataloader(self) -> CombinedLoader:
@@ -447,7 +447,7 @@ class SupervisedDataModule(DataModule):
                 batch_size=self.delics_batch_size,
                 shuffle=True,
                 num_workers=self.num_workers,
-                pin_memory=True,
+                pin_memory=False,
                 drop_last=False,
             )
         }

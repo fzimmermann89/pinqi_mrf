@@ -15,6 +15,7 @@ from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import create_radial_trajectory
 from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.delics_frames import DelicsFramePreparation
 from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
@@ -91,8 +92,9 @@ class FangModule(pl.LightningModule):
     """Separate T1 and T2 U-Nets on aliased subspace coefficient images.
 
     The input is the density-compensated NUFFT adjoint of the radial data, projected on the
-    fixed SVD basis of the dictionary and combined over coils. No iterative reconstruction,
-    Toeplitz operator or learned temporal feature extractor is involved.
+    fixed SVD basis of the dictionary and combined over coils. By default ``use_toeplitz=True``
+    uses ``DelicsFramePreparation`` for training data synthesis; set ``use_toeplitz=False``
+    for explicit forward/adjoint NUFFTs.
     """
 
     hparams: Any
@@ -111,6 +113,7 @@ class FangModule(pl.LightningModule):
         patch_size: int = 64,  # noqa: ARG002
         patches_per_slice: int = 4,  # noqa: ARG002
         output_scales: tuple[float, float] = (5.0, 0.5),  # noqa: ARG002
+        use_toeplitz: bool = True,  # noqa: ARG002
     ) -> None:
         """Set up the fixed radial encoding, the SVD basis and the two regression networks.
 
@@ -141,6 +144,8 @@ class FangModule(pl.LightningModule):
             Number of random patches drawn from each training slice.
         output_scales
             T1 and T2 values in seconds that correspond to a network output of one.
+        use_toeplitz
+            Use DCF-weighted Toeplitz frame preparation and batched cuFINUFFT noise instead of explicit NUFFTs.
         """
         super().__init__()
         self.save_hyperparameters()
@@ -165,42 +170,37 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
+        self._frame_prep: DelicsFramePreparation | None = None
+        self._val_cache: dict[int, torch.Tensor] = {}
+
+    def _frame_preparation(self) -> DelicsFramePreparation:
+        if self._frame_prep is None or self._frame_prep.basis.device != self.device:
+            self._frame_prep = DelicsFramePreparation(self.nufft, self.basis, weight=self.dcf)
+        return self._frame_prep
+
+    @torch.no_grad()
+    def _features_from_coils(self, coils: torch.Tensor) -> torch.Tensor:
+        """Combine coil subspace images with phase-anchored Inati CSM and unit voxel energy."""
+        flat = coils.flatten(2)
+        dominant = torch.linalg.eigh(flat @ flat.mH)[1][..., -1]
+        dominant = dominant * torch.sgn(dominant[..., :1]).conj()
+        calibration = einops.einsum(dominant.conj(), coils, 'batch coeff, batch coeff coil z y x -> batch coil z y x')
+        csm = mr2.algorithms.csm.inati(calibration, smoothing_width=11, n_iterations=10, extrapolate=True)
+        csm = torch.where(torch.isfinite(csm), csm, 0.0)
+        image = (csm[:, None].conj() * coils).sum(2)[:, :, 0]
+        energy = torch.linalg.vector_norm(image, dim=1, keepdim=True)
+        image = image / energy.clamp_min(torch.finfo(energy.dtype).tiny)
+        return torch.view_as_real(image).movedim(-1, 2).flatten(1, 2)
 
     @torch.no_grad()
     def features(self, kspace: torch.Tensor) -> torch.Tensor:
-        """Compute the fixed network input from radial k-space.
-
-        Each slice is gridded with density compensation, projected on the SVD basis,
-        combined over coils with Inati sensitivity maps estimated from the same images,
-        and scaled to unit energy per voxel.
-
-        Parameters
-        ----------
-        kspace
-            Radial data with shape `(batch, time, coils, 1, 1, samples)`.
-
-        Returns
-        -------
-            Real features `(Re c1, Im c1, Re c2, ...)` with shape `(batch, 2 * coefficients, y, x)`.
-        """
+        """Compute the fixed network input from radial k-space."""
         if kspace.shape[1] < len(self.basis):
             raise ValueError('K-space has fewer time points than the temporal basis.')
-        features = []
-        for slice_kspace in kspace[:, : len(self.basis)]:
-            (frames,) = self.nufft.H(self.dcf * slice_kspace)
-            coils = einops.einsum(self.basis.conj(), frames, 'time coeff, time coil z y x -> coeff coil z y x')
-            del frames
-            # Sensitivities from the dominant combination of coefficient images.
-            flat = coils.flatten(1)
-            dominant = torch.linalg.eigh(flat @ flat.mH)[1][:, -1]
-            calibration = einops.einsum(dominant.conj(), coils, 'coeff, coeff coil z y x -> coil z y x')
-            csm = mr2.algorithms.csm.inati(calibration, smoothing_width=11, n_iterations=10, extrapolate=True)
-            csm = torch.where(torch.isfinite(csm), csm, 0.0)
-            image = (csm.conj() * coils).sum(1)[:, 0]
-            energy = torch.linalg.vector_norm(image, dim=0, keepdim=True)
-            image = image / energy.clamp_min(torch.finfo(energy.dtype).tiny)
-            features.append(torch.view_as_real(image).movedim(-1, 1).flatten(0, 1))
-        return torch.stack(features)
+        (frames,) = self.nufft.H(self.dcf * kspace[:, : len(self.basis)])
+        coils = einops.einsum(self.basis.conj(), frames, 'time coeff, batch time coil z y x -> batch coeff coil z y x')
+        del frames
+        return self._features_from_coils(coils)
 
     def forward(self, kspace: torch.Tensor) -> torch.Tensor:
         """Estimate relaxation times from radial k-space.
@@ -214,7 +214,9 @@ class FangModule(pl.LightningModule):
         -------
             Unclipped T1 and T2 maps in seconds with shape `(batch, 2, y, x)`.
         """
-        features = self.features(kspace)
+        return self._predict_from_features(self.features(kspace))
+
+    def _predict_from_features(self, features: torch.Tensor) -> torch.Tensor:
         scaled = torch.cat([network(features) for network in self.networks], dim=1)
         return scaled * scaled.new_tensor(self.hparams.output_scales)[:, None, None]
 
@@ -225,13 +227,18 @@ class FangModule(pl.LightningModule):
         if not self.training or not isinstance(batch, dict) or 'delics' not in batch:
             return batch
         sample = batch['delics']
-        features = []
-        for frames, noise_std in zip(sample.pop('frames'), sample['noise_std'], strict=True):
-            (kspace,) = self.nufft(frames.to(torch.complex64)[None, :, :, None])
-            # Complex standard normal samples have unit total variance.
-            kspace.add_(noise_std * torch.randn_like(kspace))
-            features.append(self.features(kspace))
-        return {'features': torch.cat(features), **{key: sample[key] for key in ('t1', 't2', 'm0', 'mask')}}
+        if self.hparams.use_toeplitz:
+            coils, targets = self._frame_preparation()(sample, augment=False)
+            return {
+                'features': self._features_from_coils(coils),
+                **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')},
+            }
+        frames = sample.pop('frames').to(torch.complex64)[:, :, :, None]
+        (kspace,) = self.nufft(frames)
+        del frames
+        # Complex standard normal samples have unit total variance.
+        kspace.add_(mr2.utils.unsqueeze_right(sample['noise_std'], kspace.ndim - 1) * torch.randn_like(kspace))
+        return {'features': self.features(kspace), **{key: sample[key] for key in ('t1', 't2', 'm0', 'mask')}}
 
     def training_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Minimize the masked relative difference on random, randomly flipped patches."""
@@ -279,12 +286,15 @@ class FangModule(pl.LightningModule):
         """Evaluate one map with the unclipped metrics of the PINQI experiment."""
         return evaluate_map(prediction, reference, mask, display_range)
 
-    def validation_step(self, batch: DelicsRadialReferenceBatch, _batch_idx: int) -> None:
+    def validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int) -> None:
         """Log held-out metrics for monitoring; they select neither checkpoint nor hyperparameter."""
         mask = parameter_mask(batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0'])
         batch_size = len(mask)
+        if batch_idx not in self._val_cache:
+            self._val_cache[batch_idx] = self.features(batch['kspace']).cpu()
+        prediction_maps = self._predict_from_features(self._val_cache[batch_idx].to(self.device))
         for name, prediction, display_range in zip(
-            ('t1', 't2'), self(batch['kspace']).unbind(1), ((0, 2), (0, 0.2)), strict=True
+            ('t1', 't2'), prediction_maps.unbind(1), ((0, 2), (0, 0.2)), strict=True
         ):
             result = self.relaxation_metrics(batch[f'reference_{name}'], prediction, mask, display_range)
             self.log_dict(
@@ -295,6 +305,14 @@ class FangModule(pl.LightningModule):
                 },
                 batch_size=batch_size,
             )
+
+    def teardown(self, stage: str) -> None:
+        """Release cached validation features and native cuFINUFFT plans."""
+        self._val_cache.clear()
+        if self._frame_prep is not None:
+            self._frame_prep.close()
+            self._frame_prep = None
+        super().teardown(stage)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use Adam with a constant rate for half of the epochs, then a linear decay towards zero."""
