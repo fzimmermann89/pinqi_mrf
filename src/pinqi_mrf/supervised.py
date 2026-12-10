@@ -161,7 +161,7 @@ class SupervisedModule(BaseModule):
 
     def teardown(self, stage: str) -> None:
         """Release native plans before interpreter and CUDA shutdown."""
-        _ = stage
+        super().teardown(stage)
         if self._frame_preparation is not None:
             self._frame_preparation.close()
             self._frame_preparation = None
@@ -213,7 +213,7 @@ class SupervisedModule(BaseModule):
 
     def _kspace_validation_step(self, batch: DelicsRadialReferenceBatch, batch_idx: int, dataloader_idx: int) -> None:
         """Report unrestricted errors as primary metrics and clipped errors separately."""
-        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'])
+        predictions, baseline = self.reconstruct_full_kspace(batch['kspace'], cache_key=(dataloader_idx, batch_idx))
         mask = batch['mask'].to(self.device).bool()
         prefix = f'val_{dataloader_idx}'
         for clipped, metric_prefix in [(False, prefix), (True, f'{prefix}_clipped')]:
@@ -434,7 +434,7 @@ class SupervisedDataModule(DataModule):
             multiprocessing_context='spawn' if num_workers else None,
             persistent_workers=num_workers > 0,
             prefetch_factor=2 if num_workers else None,
-            timeout=120 if num_workers else 0,
+            timeout=300 if num_workers else 0,
         )
 
     def train_dataloader(self) -> CombinedLoader:
