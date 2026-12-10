@@ -9,16 +9,22 @@ data:
   num_workers: 0
 model:
   # Acquisition and dictionary: identical to the PINQI fold configuration.
-  reference_dictionary: data/delics/dictionary-two.mat
-  image_size: 256
-  n_readout_samples: 256
-  n_coils: 8
-  n_compressed_coils: 8
-  n_subspace_coefficients: 10
-  n_timepoints: 320
-  nonlinear_solver_batch_size: 2048
-  relaxation_bounds: [[0.02, 5.0], [0.01, 4.0]]
-  parameter_ranges: [[-1.0, 1.0, 360], [-1.0, 1.0, 220]]
+  acquisition:
+    reference_dictionary: data/delics/dictionary-two.mat
+    image_size: 256
+    n_readout_samples: 256
+    n_coils: 8
+    n_compressed_coils: 8
+    n_subspace_coefficients: 10
+    n_timepoints: 320
+    relaxation_bounds: [[0.02, 5.0], [0.01, 4.0]]
+    parameter_ranges: [[-1.0, 1.0, 360], [-1.0, 1.0, 220]]
+  pinqi:
+    nonlinear_solver_batch_size: 2048
+  optimizer:
+    lr: 0.0001
+  ema:
+    decay: 0.9999
   # Published denoiser; attention at the three coarsest of six levels.
   num_channels: 128
   num_res_blocks: 2
@@ -26,9 +32,7 @@ model:
   attention_resolutions: [32, 16, 8]
   num_heads: 4
   diffusion_steps: 1000
-  lr: 0.0001
   lr_anneal_steps: 150000
-  ema_decay: 0.9999
   # Published sampling values; lmbda and tau depend on the operator and must be selected on training subjects.
   sampling_steps: 30
   lmbda: 0.0001

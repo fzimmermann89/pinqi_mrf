@@ -184,7 +184,6 @@ class HydraMapper(pl.LightningModule):
         lr_decay_epochs: int = 10,  # noqa: ARG002
         kernel_weight_decay: float = 1e-4,  # noqa: ARG002
         head_max_norm: float = 3.0,  # noqa: ARG002
-        dictionary_sha256: str | None = None,  # noqa: ARG002
     ) -> None:
         """Initialize the mapper with the training recipe of the released script.
 
@@ -202,8 +201,6 @@ class HydraMapper(pl.LightningModule):
             Weight of the squared L2 penalty on the convolution kernels outside the nonlocal blocks.
         head_max_norm
             Max-norm constraint on the weights of each output unit.
-        dictionary_sha256
-            Checksum of the dictionary used to train the mapper.
         """
         super().__init__()
         self.save_hyperparameters()

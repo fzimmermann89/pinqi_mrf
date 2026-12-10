@@ -1,10 +1,9 @@
 """Train the SuperMRF comparator on one leave-one-subject-out DELICS fold."""
 
-from pinqi_mrf.cli import CheckpointDirSaveConfigCallback  # isort: skip
+from pinqi_mrf.cli import CheckpointDirSaveConfigCallback, configure_runtime  # isort: skip
 
 from pathlib import Path
 
-import torch
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.cli import LightningArgumentParser, LightningCLI
 from lightning.pytorch.loggers import WandbLogger
@@ -38,8 +37,7 @@ class SuperMRFCLI(LightningCLI):
 
 
 if __name__ == '__main__':
-    torch.set_num_threads(4)
-    torch.set_float32_matmul_precision('high')
+    configure_runtime()
     SuperMRFCLI(
         SuperMRFModule,
         SupervisedDataModule,

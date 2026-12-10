@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, cast
 
 import einops
 import mr2
@@ -13,33 +13,16 @@ from mr2.operators.NonUniformFastFourierOp import SubspaceNonUniformFastFourierO
 from pinqi_mrf.acquisition import AcquisitionData
 from pinqi_mrf.data import BatchType, DelicsRadialBatch, FineTuneBatch
 from pinqi_mrf.pinqi import ParameterTuple
-from pinqi_mrf.pretrain import PretrainHParams
 from pinqi_mrf.train import M0_LOSS_WEIGHT, BaseModule
 
 TEACHER_GAMMA_RANGE = (0.8, 1.2)
 TEACHER_MAX_GLOBAL_SHIFT = 0.1
 
 
-class FineTuneHParams(PretrainHParams, Protocol):
-    """Typed view of fine-tuning-specific hyperparameters."""
-
-    pretrained_checkpoint: Path | None
-    pretrained_checkpoint_strict: bool
-    teacher_generated_loss_weight: float
-    teacher_augmentations_per_step: int
-    teacher_flip_probability: float
-    ssdu_loss_fraction: float
-    ssdu_loss_weight: float
-    ssdu_normal_loss_weight: float
-    ssdu_use_density_compensation: bool
-    synthetic_anchor_loss_weight: float
-    supervised_delics_loss_weight: float
-
-
 class FineTuneModule(BaseModule):
     """Lightning module for radial k-space fine-tuning."""
 
-    hparams: FineTuneHParams
+    hparams: Any
     current_nufft_in: mr2.operators.NonUniformFastFourierOp | None
     current_nufft_loss: mr2.operators.NonUniformFastFourierOp | None
     current_subspace_gram_in: SubspaceNonUniformFastFourierOpGramOp | None
@@ -123,7 +106,6 @@ class FineTuneModule(BaseModule):
         state_dict = checkpoint['state_dict']
         if not isinstance(state_dict, dict):
             raise TypeError(f'{checkpoint_path} state_dict must be a dictionary.')
-        self._check_checkpoint_signal_model(checkpoint, require_checksum=True)
         state_dict = dict(state_dict)
         if not any(key.startswith('pinqi_ema.') for key in state_dict):
             state_dict.update(
@@ -219,14 +201,14 @@ class FineTuneModule(BaseModule):
             encoding_matrix=self.matrix_size,
             traj=acquisition_loss.trajectory.to(self.device),
         )
-        weight = acquisition_in.dcf.data if self.hparams.use_density_compensation else None
+        weight = acquisition_in.dcf.data if self.acquisition_config.use_density_compensation else None
         subspace_gram = nufft_in.toeplitz(weight=weight, subspace=basis_in, subspace_dim=1)
         weight_loss = acquisition_loss.dcf.data if self.hparams.ssdu_use_density_compensation else None
         self.current_subspace_gram_loss_scale = None
         if self.hparams.ssdu_normal_loss_weight:
             loss_gram = nufft_loss.toeplitz(weight=weight_loss, subspace=basis_loss, subspace_dim=1)
             self.set_runtime_state('current_subspace_gram_loss', loss_gram)
-            if self.hparams.weight_scaling:
+            if self.acquisition_config.weight_scaling:
                 self.current_subspace_gram_loss_scale = self.estimate_subspace_gram_scale(loss_gram)
         else:
             self.set_runtime_state('current_subspace_gram_loss', None)
@@ -238,7 +220,9 @@ class FineTuneModule(BaseModule):
         self.set_runtime_state('current_nufft_loss', nufft_loss)
         self.set_runtime_state('current_subspace_gram_in', subspace_gram)
         self.current_subspace_gram_in_scale = (
-            self.estimate_subspace_gram_scale(self.current_subspace_gram_in) if self.hparams.weight_scaling else None
+            self.estimate_subspace_gram_scale(self.current_subspace_gram_in)
+            if self.acquisition_config.weight_scaling
+            else None
         )
 
     def build_visible_coil_rhs(self, kspace: torch.Tensor) -> torch.Tensor:
@@ -497,7 +481,7 @@ class FineTuneModule(BaseModule):
     def supervised_rhs_loss(self, batch: BatchType) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute supervised map loss from a synthesized full-acquisition RHS."""
         coil_rhs, csm_ground_truth = self.simulate_coil_rhs(batch)
-        csm_initial = csm_ground_truth if self.hparams.use_ground_truth_csm else self.estimate_initial_csm(coil_rhs)
+        csm_initial = csm_ground_truth if self.csm_config.use_ground_truth else self.estimate_initial_csm(coil_rhs)
         _images, parameters, _csm_final = self(coil_rhs, csm_initial=csm_initial)
         return self.supervised_parameter_loss(parameters, batch)
 

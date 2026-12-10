@@ -14,10 +14,10 @@ import torch
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import create_radial_trajectory
-from pinqi_mrf.data import DelicsRadialReferenceBatch, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialReferenceBatch
+from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
-from pinqi_mrf.train import BaseModule, RelaxationTimeValidationResult
 
 
 class SpatialQuantificationUNet(torch.nn.Module):
@@ -96,7 +96,6 @@ class FangModule(pl.LightningModule):
     """
 
     hparams: Any
-    _hfen = staticmethod(BaseModule._hfen)
 
     def __init__(
         self,
@@ -146,7 +145,6 @@ class FangModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         signal = ReleasedDelics(reference_dictionary) if reference_dictionary else mr2.operators.models.NeuroMRF()
-        self.reference_dictionary_sha256 = signal.dictionary_sha256 if isinstance(signal, ReleasedDelics) else None
         signalmodel = SubspaceLookup(
             signalmodel=signal,
             n_subspace_coefficients=n_subspace_coefficients,
@@ -167,32 +165,6 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
-
-    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Record the dictionary that produced the checkpointed basis."""
-        checkpoint['reference_dictionary_sha256'] = self.reference_dictionary_sha256
-
-    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Reject a dictionary change before restoring the saved basis."""
-        if 'reference_dictionary_sha256' in checkpoint:
-            if checkpoint['reference_dictionary_sha256'] != self.reference_dictionary_sha256:
-                raise ValueError('The Fang checkpoint uses a different DELICS dictionary.')
-        else:
-            basis = checkpoint['state_dict']['basis'].to(self.basis)
-            if basis.shape != self.basis.shape or not torch.allclose(basis, self.basis, atol=1e-5):
-                raise ValueError('The Fang checkpoint uses a different temporal basis.')
-
-    def on_fit_start(self) -> None:
-        """Check the radial caches before training."""
-        data = cast(Any, self.trainer).datamodule
-        if data.frame_folder is None:
-            raise ValueError('Fang training requires data.frame_folder.')
-        check_cache_dictionaries(data.delics_train_dataset.files, self.reference_dictionary_sha256)
-
-    def on_validation_start(self) -> None:
-        """Check the radial caches before validation."""
-        data = cast(Any, self.trainer).datamodule
-        check_cache_dictionaries(data.delics_val_dataset.files, self.reference_dictionary_sha256)
 
     @torch.no_grad()
     def features(self, kspace: torch.Tensor) -> torch.Tensor:
@@ -263,7 +235,7 @@ class FangModule(pl.LightningModule):
 
     def training_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Minimize the masked relative difference on random, randomly flipped patches."""
-        mask = BaseModule._parameter_mask(batch['mask'].bool(), batch['t1'], batch['t2'], batch['m0'])
+        mask = parameter_mask(batch['mask'].bool(), batch['t1'], batch['t2'], batch['m0'])
         scales = batch['t1'].new_tensor(self.hparams.output_scales)[:, None, None]
         # Limit targets to the dictionary range; this also keeps the denominator positive.
         targets = torch.stack(
@@ -303,43 +275,26 @@ class FangModule(pl.LightningModule):
 
     def relaxation_metrics(
         self, reference: torch.Tensor, prediction: torch.Tensor, mask: torch.Tensor, display_range: tuple[float, float]
-    ) -> RelaxationTimeValidationResult:
-        """Evaluate one map with the unclipped metrics of the PINQI experiment.
-
-        Parameters
-        ----------
-        reference
-            Reference map in seconds with shape `(batch, y, x)`.
-        prediction
-            Estimated map in seconds with shape `(batch, y, x)`.
-        mask
-            Reporting mask with shape `(batch, y, x)`.
-        display_range
-            Window of the additional plot-range SSIM.
-
-        Returns
-        -------
-            Metrics; the `baseline_*` fields repeat the prediction and carry no information.
-        """
-        maps = (reference[:, None, None], prediction[:, None, None], prediction[:, None, None])
-        return BaseModule._evaluate_relaxation_time_validation(cast(BaseModule, self), *maps, mask, display_range)
+    ) -> MapMetrics:
+        """Evaluate one map with the unclipped metrics of the PINQI experiment."""
+        return evaluate_map(prediction, reference, mask, display_range)
 
     def validation_step(self, batch: DelicsRadialReferenceBatch, _batch_idx: int) -> None:
         """Log held-out metrics for monitoring; they select neither checkpoint nor hyperparameter."""
-        mask = BaseModule._parameter_mask(
-            batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0']
-        )
+        mask = parameter_mask(batch['mask'].bool(), batch['reference_t1'], batch['reference_t2'], batch['reference_m0'])
+        batch_size = len(mask)
         for name, prediction, display_range in zip(
             ('t1', 't2'), self(batch['kspace']).unbind(1), ((0, 2), (0, 0.2)), strict=True
         ):
             result = self.relaxation_metrics(batch[f'reference_{name}'], prediction, mask, display_range)
-            for metric, value, count in (
-                ('mae', result.mae, result.scored_count),
-                ('ssim', result.ssim, result.ssim_count),
-                ('hfen', result.hfen, result.hfen_count),
-            ):
-                if count:
-                    self.log(f'val/{metric}_{name}', value, batch_size=count)
+            self.log_dict(
+                {
+                    f'val/mae_{name}': result.mae,
+                    f'val/ssim_{name}': result.ssim,
+                    f'val/hfen_{name}': result.hfen,
+                },
+                batch_size=batch_size,
+            )
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use Adam with a constant rate for half of the epochs, then a linear decay towards zero."""

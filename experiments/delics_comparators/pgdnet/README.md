@@ -44,7 +44,7 @@ estimation, masks and metrics. No shared source file is changed. The other nine 
 - `data.folder`: radial cache `delics_radial_caseXXX.h5` (k-space derived from the coil frames,
   masks, reference maps fitted to 500 frames). Used for validation and evaluation.
 - `data.frame_folder`: coil-frame cache `caseXXX-t352-c8.h5` of the training subjects.
-- `model.reference_dictionary`: `dictionary-two.mat`, fingerprints after two preparatory trains.
+- `model.acquisition.reference_dictionary`: `dictionary-two.mat`, fingerprints after two preparatory trains.
 - `model.decoder_checkpoint`: written by `train_decoder.py`.
 
 Training k-space is made in `PGDNetModule.simulate_kspace`: the coil frames get the geometric and

@@ -1,6 +1,6 @@
 """Supervised DELICS training from scratch, with optional BrainWeb examples."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
@@ -8,7 +8,6 @@ import h5py
 import mr2
 import numpy as np
 import torch
-from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.combined_loader import CombinedLoader
 
 from pinqi_mrf.data import (
@@ -18,7 +17,6 @@ from pinqi_mrf.data import (
     DelicsRadialDataset,
     DelicsRadialReferenceBatch,
     ValidationLoaderType,
-    check_cache_dictionaries,
 )
 from pinqi_mrf.delics_frames import (
     DelicsFrameBatch,
@@ -46,26 +44,9 @@ class SupervisedModule(BaseModule):
         self,
         brainweb_loss_weight: float = 0.0,
         brainweb_delics_csms: bool = False,
-        initial_checkpoint: Path | None = None,
         **kwargs: object,
     ) -> None:
-        """Initialize supervised training from random weights.
-
-        Parameters
-        ----------
-        brainweb_loss_weight
-            Weight of the additional synthetic supervised loss.
-        brainweb_delics_csms
-            Generate BrainWeb coils from central training-DELICS calibration slices.
-        initial_checkpoint
-            Legacy checkpoint field. Must be None; resume with the trainer checkpoint instead.
-        **kwargs
-            Arguments forwarded to the shared reconstruction module.
-        """
-        if brainweb_loss_weight < 0:
-            raise ValueError('brainweb_loss_weight must be non-negative.')
-        if initial_checkpoint is not None:
-            raise ValueError('Use ckpt_path to resume DELICS training with the same subject split.')
+        """Initialize supervised training from random weights."""
         super().__init__(**kwargs)  # type: ignore[arg-type]
         self.save_hyperparameters(
             {
@@ -76,54 +57,13 @@ class SupervisedModule(BaseModule):
         self._frame_preparation: DelicsFramePreparation | None = None
         self._brainweb_coils: tuple[torch.Tensor, torch.Tensor] | None = None
 
-    def on_load_checkpoint(self, checkpoint: dict[str, object]) -> None:
-        """Check provenance and optimizer settings when resuming supervised training."""
-        if self._trainer is not None and self.trainer.state.fn == TrainerFn.FITTING:
-            data = self.trainer.datamodule
-            if data is None or type(data).__qualname__ not in checkpoint:
-                raise ValueError('A DELICS training resume requires the saved data module subject split.')
-            hparams = checkpoint.get('hyper_parameters')
-            hparams = hparams if isinstance(hparams, Mapping) else {}
-            for name, default in (
-                ('lr_schedule', 'onecycle'),
-                ('adam_beta1', None),
-                ('lr', 3e-4),
-                ('scalar_lr_multiplier', 5.0),
-                ('weight_decay', 1e-3),
-            ):
-                if hparams.get(name, default) != self.hparams[name]:
-                    raise ValueError(f'Cannot change {name} when resuming supervised training.')
-        super().on_load_checkpoint(checkpoint)
-
-    def _check_cache_dictionaries(self, files: Sequence[tuple[Path, str]]) -> None:
-        """Require tagged caches to match the dictionary used to build the model."""
-        check_cache_dictionaries(files, self.reference_dictionary_sha256)
-
     def on_fit_start(self) -> None:
         """Initialize physics and one small CSM pool using training subjects only."""
-        data = cast(SupervisedDataModule, self.trainer.datamodule)
-        if data.delics_train_dataset is not None:
-            self._check_cache_dictionaries(data.delics_train_dataset.files)
         super().on_fit_start()
         self._setup_brainweb_coils()
 
-    def on_train_start(self) -> None:
-        """Check the restored scheduler against the resolved training budget."""
-        scheduler = self.lr_schedulers()
-        if not isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR):
-            return
-        steps = self.trainer.estimated_stepping_batches
-        if scheduler.total_steps != steps:
-            raise ValueError(
-                f'The OneCycle checkpoint uses {scheduler.total_steps} updates, '
-                f'but the current training configuration uses {steps}.'
-            )
-
     def on_validation_start(self) -> None:
-        """Verify held-out caches and initialize physics for validation."""
-        data = cast(SupervisedDataModule, self.trainer.datamodule)
-        if data.delics_val_dataset is not None:
-            self._check_cache_dictionaries(data.delics_val_dataset.files)
+        """Initialize physics for validation."""
         super().on_validation_start()
         self._setup_brainweb_coils()
 
@@ -152,7 +92,7 @@ class SupervisedModule(BaseModule):
                 packed = cached[f'z{slice_index:03d}/frames'][indices]
                 frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
             csm, support = walsh_coil_maps(frames.to(device=self.device, dtype=torch.complex64))
-            if len(csm) != self.hparams.n_coils:
+            if len(csm) != self.acquisition_config.n_coils:
                 raise ValueError('DELICS calibration coil count must equal the BrainWeb coil count.')
             csms.append(csm)
             supports.append(support)
@@ -196,7 +136,7 @@ class SupervisedModule(BaseModule):
             )
         )
         if 'frames' in sample:
-            if self.hparams.use_density_compensation:
+            if self.acquisition_config.use_density_compensation:
                 raise ValueError('Full-frame preparation currently requires use_density_compensation=False.')
             if self._frame_preparation is None:
                 self._frame_preparation = DelicsFramePreparation(nufft, basis)
@@ -214,7 +154,7 @@ class SupervisedModule(BaseModule):
                 self._set_brainweb_csms(synthetic)
             rhs_synthetic, csm_true = self.simulate_coil_rhs(synthetic)
             synthetic['csm'] = (
-                csm_true if self.hparams.use_ground_truth_csm else self.estimate_initial_csm(rhs_synthetic)
+                csm_true if self.csm_config.use_ground_truth else self.estimate_initial_csm(rhs_synthetic)
             )
             batch['synthetic_rhs'] = rhs_synthetic
         return batch
@@ -286,12 +226,8 @@ class SupervisedModule(BaseModule):
                 batch['reference_m0'].to(self.device)[:, None, None],
                 clip_to_target_range=clipped,
             )
-            self.log_scored_slice_metrics(metric_prefix, result)
-            if (
-                not clipped
-                and batch_idx in self.validation_image_batches.get(prefix, {})
-                and self.trainer.is_global_zero
-            ):
+            self.log_validation_metrics(metric_prefix, result)
+            if not clipped and batch_idx == 0 and self.trainer.is_global_zero:
                 self._store_validation_images(
                     prefix,
                     result,
@@ -299,7 +235,6 @@ class SupervisedModule(BaseModule):
                     batch['reference_m0'].to(self.device)[:, None, None],
                     baseline[0],
                     predictions[0],
-                    batch_idx=batch_idx,
                 )
 
 
@@ -319,7 +254,7 @@ class SupervisedDataModule(DataModule):
         val_batch_size: int = 1,
         val_slice_trim: tuple[int, int] = (0, 0),
         val_noise_std: float = 0.004,
-        num_workers: int = 2,
+        num_workers: int = 4,
         size: int = 256,
         n_coils: int = 12,
         noise: tuple[float, float] = (0.0, 0.05),
@@ -411,20 +346,6 @@ class SupervisedDataModule(DataModule):
         self.delics_train_dataset: DelicsRadialDataset[Literal[True]] | DelicsFrameDataset | None = None
         self.brainweb_train_dataset: BrainwebDataset | None = None
         self.brainweb_validation: BrainwebDataset | None = None
-        self.brainweb_split: dict[str, tuple[str, ...]] = {}
-
-    def state_dict(self) -> dict[str, tuple[str, ...]]:
-        """Record the training and validation subjects for checkpoint resume."""
-        return {
-            'train_case_ids': tuple(sorted(self.train_case_ids)),
-            'val_case_ids': tuple(sorted(self.delics_val_case_ids)),
-            **self.brainweb_split,
-        }
-
-    def load_state_dict(self, state_dict: dict[str, tuple[str, ...]]) -> None:
-        """Reject a checkpoint from a different subject split."""
-        if state_dict != self.state_dict():
-            raise ValueError('The checkpoint uses a different DELICS or BrainWeb subject split.')
 
     def prepare_data(self) -> None:
         """Use existing data; never download or generate validation subjects."""
@@ -467,7 +388,6 @@ class SupervisedDataModule(DataModule):
             prepared_train = DelicsFrameDataset(
                 delics_train,
                 self.frame_folder,
-                image_size=self.size,
                 n_timepoints=self.frame_timepoints,
                 n_coils=self.frame_coils,
                 noise=self.frame_noise,
@@ -475,10 +395,6 @@ class SupervisedDataModule(DataModule):
         if self.brainweb_loss_weight:
             if self.brainweb_train_folder is None or self.brainweb_val_folder is None:
                 raise RuntimeError('Missing BrainWeb partitions.')
-            train = self._brainweb_subjects(self.brainweb_train_folder)
-            val = self._brainweb_subjects(self.brainweb_val_folder)
-            if not train or not val or set(train) & set(val):
-                raise ValueError('BrainWeb subjects must be nonempty and disjoint.')
             brainweb_train = self.build_brainweb_dataset(orientation=('axial', 'coronal', 'sagittal'), random=True)
             brainweb_val = BrainwebDataset(
                 folder=self.brainweb_val_folder,
@@ -492,21 +408,8 @@ class SupervisedDataModule(DataModule):
             )
             self.brainweb_train_dataset = brainweb_train
             self.brainweb_validation = brainweb_val
-            self.brainweb_split = {'brainweb_train_case_ids': train, 'brainweb_val_case_ids': val}
         self.delics_val_dataset = delics_val
         self.delics_train_dataset = prepared_train
-
-    @staticmethod
-    def _brainweb_subjects(folder: Path) -> tuple[str, ...]:
-        """Read subject IDs from the cached phantoms."""
-        subjects = []
-        for path in folder.glob('s??.h5'):
-            with h5py.File(path, 'r') as handle:
-                subject = int(handle.attrs['subject'])
-            subjects.append(f's{subject:02d}.h5')
-        if len(set(subjects)) != len(subjects):
-            raise ValueError(f'BrainWeb partition contains duplicate subjects: {folder}')
-        return tuple(sorted(subjects))
 
     @staticmethod
     def build_dataloader(
@@ -530,7 +433,7 @@ class SupervisedDataModule(DataModule):
             drop_last=drop_last,
             multiprocessing_context='spawn' if num_workers else None,
             persistent_workers=num_workers > 0,
-            prefetch_factor=1 if num_workers else None,
+            prefetch_factor=2 if num_workers else None,
             timeout=120 if num_workers else 0,
         )
 

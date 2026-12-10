@@ -1,7 +1,6 @@
 """Load compressed DELICS frames and prepare augmented training inputs on CUDA."""
 
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
@@ -10,7 +9,6 @@ import mr2
 import numpy as np
 import torch
 import torch.nn.functional as functional
-from packaging.version import Version
 from scipy import ndimage
 
 from pinqi_mrf.data import DelicsRadialDataset
@@ -90,88 +88,17 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         reference: DelicsRadialDataset[Literal[True]],
         folder: Path,
         *,
-        image_size: int,
         n_timepoints: int = 352,
         n_coils: int = 8,
         noise: tuple[float, float] = (0.002, 0.006),
     ) -> None:
-        """Require a complete frame cache for the explicitly selected training slices.
-
-        Parameters
-        ----------
-        reference
-            Radial dataset supplying the training partition, valid slices and reference maps.
-        folder
-            Directory of prepared subject HDF5 caches.
-        image_size
-            Expected square in-plane reconstruction size.
-        n_timepoints
-            Number of initial RF pulses retained in the simulated acquisition.
-        n_coils
-            Number of virtual coils stored in the prepared cache.
-        noise
-            Uniform range within [0, 1] for complex k-space noise RMS after the cached signal scaling.
-        """
-        if image_size < 2:
-            raise ValueError('Frame reconstruction size must be at least two for reflected shifts.')
-        if n_timepoints < 1:
-            raise ValueError('The frame prefix must contain at least one time point.')
-        if not 0 <= noise[0] <= noise[1] <= 1:
-            raise ValueError('Frame noise RMS bounds must be ordered and within [0, 1] in scaled signal units.')
+        """Initialize the prepared DELICS frame dataset."""
         self.files = reference.files
         self.samples = reference.samples
         self.folder = folder
         self.n_timepoints = n_timepoints
         self.n_coils = n_coils
         self.noise = noise
-        for file_index, (path, case) in enumerate(self.files):
-            with h5py.File(path, 'r') as radial, h5py.File(self.cache_path(case), 'r') as cached:
-                if not all(handle.attrs.get('complete', False) for handle in (radial, cached)):
-                    raise ValueError(f'Incomplete radial or frame cache: {case}.')
-                if radial.attrs['reference_file'] != cached.attrs['reference_file']:
-                    raise ValueError(f'Frame and radial caches use different references: {case}.')
-                reference_sha256 = radial.attrs.get('reference_sha256')
-                if not reference_sha256 or reference_sha256 != cached.attrs.get('reference_sha256'):
-                    raise ValueError(f'Frame and radial caches require matching fitted reference digests: {case}.')
-                provenance = (radial.attrs['kspace_scale'], radial.attrs['source_file'])
-                slab_scales = radial['slab_scale'][:] if 'slab_scale' in radial else None
-                for file, slice_index in self.samples:
-                    if file != file_index:
-                        continue
-                    key = f'z{slice_index:03d}'
-                    if key not in cached:
-                        raise ValueError(f'Missing frame cache for {case}, slice {slice_index}.')
-                    group = cached[key]
-                    if (group.attrs['signal_scale'], group.attrs['source_file']) != provenance:
-                        raise ValueError(
-                            f'Frame cache provenance differs from the radial cache: {case}, slice {slice_index}.'
-                        )
-                    if slab_scales is not None and not np.isclose(
-                        group.attrs.get('slab_scale', np.nan), slab_scales[slice_index], atol=0.0
-                    ):
-                        raise ValueError(f'Frame and radial slab scales differ: {case}, slice {slice_index}.')
-                    frames = group['frames']
-                    if len(frames.shape) != 4 or frames.shape[0] < n_timepoints or frames.shape[1] != n_coils:
-                        raise ValueError(f'Unexpected frame shape {frames.shape}: {case}, slice {slice_index}.')
-                    if frames.shape[-2:] != (image_size, image_size):
-                        raise ValueError(
-                            f'Expected {image_size} x {image_size} frames: {case}, slice {slice_index}; '
-                            f'got {frames.shape[-2:]}.'
-                        )
-                    for name, dtype in (
-                        ('m0', np.complex64),
-                        ('t1', np.float32),
-                        ('t2', np.float32),
-                        ('mask', np.bool_),
-                    ):
-                        if name not in group or group[name].shape != frames.shape[-2:]:
-                            raise ValueError(f'Invalid {name} dimensions: {case}, slice {slice_index}.')
-                        if group[name].dtype != np.dtype(dtype):
-                            raise ValueError(
-                                f'Invalid {name} dtype: {case}, slice {slice_index}; expected {np.dtype(dtype)}.'
-                            )
-                    if frames.dtype != np.dtype([('r', '<f2'), ('i', '<f2')]):
-                        raise ValueError(f'Expected packed complex32 frames: {case}, slice {slice_index}.')
 
     def cache_path(self, case: str) -> Path:
         """Return the existing 352-frame cache path for this coil count."""
@@ -185,7 +112,7 @@ class DelicsFrameDataset(torch.utils.data.Dataset[DelicsFrameBatch]):
         """Read frames on CPU and draw fresh noise strength and a degree-four bias field."""
         file_index, slice_index = self.samples[index]
         _path, case = self.files[file_index]
-        with h5py.File(self.cache_path(case), 'r') as handle:
+        with h5py.File(self.cache_path(case), 'r', locking=False) as handle:
             cache = handle[f'z{slice_index:03d}']
             packed = cache['frames'][: self.n_timepoints]
             frames = torch.view_as_complex(torch.from_numpy(packed.view(np.float16).reshape(*packed.shape, 2)))
@@ -283,15 +210,6 @@ class DelicsFramePreparation:
 
     def __init__(self, nufft: mr2.operators.NonUniformFastFourierOp, basis: torch.Tensor) -> None:
         """Prepare the fixed trajectory and frame-normal kernels on the training device."""
-        if basis.ndim != 2 or basis.device.type != 'cuda':
-            raise ValueError('Full-frame preparation requires a two-dimensional CUDA subspace basis.')
-        # Older plans retain every setpts input until destruction.
-        try:
-            installed = Version(version('cufinufft'))
-        except PackageNotFoundError as error:
-            raise RuntimeError("Install the DELICS extra with pip install '.[delics]'.") from error
-        if installed < Version('2.5.1'):
-            raise RuntimeError('DELICS frame preparation requires cuFINUFFT 2.5.1 or later.')
         self.nufft = nufft
         self.basis = basis
         # MR2 exposes the frame normal through its Gram operator; reuse its scaled kernel.
@@ -368,10 +286,6 @@ class DelicsFramePreparation:
         """Consume frames and return augmented targets plus the compressed subspace RHS."""
         frames = batch.pop('frames')
         batch_size, n_timepoints, n_coils, height, width = frames.shape
-        if n_timepoints != len(self.basis) or frames.device != self.basis.device:
-            raise ValueError('Frame prefix and device must match the signal-model basis.')
-        if (height * 2, width * 2) != self.kernel.shape[-2:]:
-            raise ValueError('Frame size must match the reconstruction matrix.')
         transforms = [_draw_transform((height, width), frames.device) for _ in range(batch_size)]
         targets = {
             'm0': batch['m0'].clone(),

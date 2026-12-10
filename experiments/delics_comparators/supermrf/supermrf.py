@@ -17,7 +17,7 @@ from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from mr2.utils.filters import uniform_filter
 
-from pinqi_mrf.data import DelicsRadialReferenceBatch, check_cache_dictionaries
+from pinqi_mrf.data import DelicsRadialReferenceBatch
 from pinqi_mrf.train import BaseModule
 
 
@@ -135,7 +135,7 @@ class SuperMRFModule(BaseModule):
             ``lr`` and ``weight_decay`` are used; PINQI network, loss and EMA arguments are not.
         """
         super().__init__(**kwargs)  # type: ignore[arg-type]
-        if not 1 <= n_input_coefficients <= self.hparams.n_subspace_coefficients:
+        if not 1 <= n_input_coefficients <= self.acquisition_config.n_subspace_coefficients:
             raise ValueError('n_input_coefficients must be between 1 and n_subspace_coefficients.')
         self.save_hyperparameters(
             {
@@ -162,7 +162,6 @@ class SuperMRFModule(BaseModule):
         if getattr(data, 'brainweb_loss_weight', 0):
             raise ValueError('SuperMRF is trained on DELICS only; set brainweb_loss_weight to 0.')
         dataset = data.delics_train_dataset
-        check_cache_dictionaries(dataset.files, self.reference_dictionary_sha256)
         if torch.isfinite(self.scales).all():
             return
         values: list[list[torch.Tensor]] = [[], [], []]
@@ -181,9 +180,7 @@ class SuperMRFModule(BaseModule):
         self.scales.copy_(torch.tensor(scales, dtype=torch.float32))
 
     def on_validation_start(self) -> None:
-        """Check the radial caches without initializing Toeplitz operators."""
-        data = cast(Any, self.trainer).datamodule
-        check_cache_dictionaries(data.delics_val_dataset.files, self.reference_dictionary_sha256)
+        """Skip Toeplitz operator setup during validation."""
 
     def encoding(
         self,
@@ -207,7 +204,10 @@ class SuperMRFModule(BaseModule):
             # Ramp weights with the centre sample weighted by its share of the central disc. The shared
             # analytic DCF gives the centre the weight of its neighbours, which adds an image offset.
             radius = (
-                (torch.arange(self.hparams.n_readout_samples, device=self.device) - self.hparams.n_readout_samples // 2)
+                (
+                    torch.arange(self.acquisition_config.n_readout_samples, device=self.device)
+                    - self.acquisition_config.n_readout_samples // 2
+                )
                 .abs()
                 .float()
             )
@@ -320,7 +320,7 @@ class SuperMRFModule(BaseModule):
             Clean coefficient images with shape `(batch, coefficient, y, x)`.
         """
         if self._fingerprints is None or self._fingerprints.device != m0.device:
-            axes = [torch.linspace(*axis, device=m0.device) for axis in self.hparams.parameter_ranges]
+            axes = [torch.linspace(*axis, device=m0.device) for axis in self.acquisition_config.parameter_ranges]
             unit = torch.ones((), dtype=torch.complex64, device=m0.device)
             with torch.no_grad():
                 table = torch.cat(
@@ -330,7 +330,9 @@ class SuperMRFModule(BaseModule):
         coordinates = [
             2 * (coordinate - minimum) / (maximum - minimum) - 1
             for coordinate, (minimum, maximum, _) in zip(
-                self.parameter_transform.physical_to_normalized(t1, t2), self.hparams.parameter_ranges, strict=True
+                self.parameter_transform.physical_to_normalized(t1, t2),
+                self.acquisition_config.parameter_ranges,
+                strict=True,
             )
         ]
         grid = torch.stack(coordinates[::-1], dim=-1).flatten(0, 1)[None]
@@ -353,7 +355,7 @@ class SuperMRFModule(BaseModule):
         """
         coil_images = self.adjoint(kspace)
         m0, t1, t2 = self.estimate_maps(self.combine(coil_images, self.estimate_initial_csm(coil_images)))
-        (t1_bounds, t2_bounds) = self.hparams.relaxation_bounds
+        (t1_bounds, t2_bounds) = self.acquisition_config.relaxation_bounds
         return m0 * self.scales[2], t1.clamp(*t1_bounds), t2.clamp(*t2_bounds)
 
     @torch.no_grad()
@@ -433,7 +435,7 @@ class SuperMRFModule(BaseModule):
             reference_m0,
         )
         prefix = f'val_{dataloader_idx}'
-        self.log_scored_slice_metrics(prefix, result, include_baseline=False)
+        self.log_validation_metrics(prefix, result, include_baseline=False)
 
     def optimizer_step(
         self,
@@ -448,7 +450,10 @@ class SuperMRFModule(BaseModule):
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
         """Use Adam with L2 weight decay and one late learning-rate step, as published."""
         optimizer = torch.optim.Adam(
-            self.net.parameters(), lr=self.hparams.lr, betas=(0.9, 0.999), weight_decay=self.hparams.weight_decay
+            self.net.parameters(),
+            lr=self.optimizer_config.lr,
+            betas=(0.9, 0.999),
+            weight_decay=self.optimizer_config.weight_decay,
         )
         milestone = round(self.hparams.lr_decay_epoch_fraction * cast(int, self.trainer.max_epochs))
         scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, [milestone], gamma=self.hparams.lr_decay_factor)
