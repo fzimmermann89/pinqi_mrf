@@ -90,6 +90,7 @@ fi
 # Use offline logging by default. HPC users can opt in to their existing proxy setup.
 export WANDB_MODE=${WANDB_MODE:-offline}
 if [[ "$WANDB_MODE" == online && -n "${PINQI_PROXYCHAINS_DIR:-}" ]]; then
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
     test -r "$PINQI_PROXYCHAINS_DIR/proxychains.conf"
     test -r "$PINQI_PROXYCHAINS_DIR/libproxychains.so.4"
     ca_source=$("$python" -c 'import certifi; print(certifi.where())')
