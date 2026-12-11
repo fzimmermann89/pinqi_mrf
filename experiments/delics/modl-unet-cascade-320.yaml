@@ -1,0 +1,35 @@
+# Decoupled baseline: 4-iteration Subspace U-Net MoDL followed by a U-Net mapping
+# subspace coefficients directly to (M0, T1, T2), trained jointly with image + parameter loss.
+model:
+  acquisition:
+    parameter_ranges:
+    - - -1.0
+      - 1.0
+      - 180
+    - - -1.0
+      - 1.0
+      - 110
+  pinqi:
+    parameter_prior: image
+    use_image_net: true
+    use_parameter_net: true
+    use_dictionary_match: false
+    use_signal_feedback: false
+    initial_cg_iterations: 20
+    spatial_regularization: true
+    spatial_regularization_bound: 5.0
+    per_mode_regularization: true
+    cross_mode_attention: false
+  loss:
+    weights:
+    - 1.0
+    relaxation_loss: log_l1
+    image_loss_weight: 1.0
+  optimizer:
+    lr_schedule: onecycle
+    adam_beta1: 0.9
+    scalar_lr_multiplier: 3.0
+trainer:
+  check_val_every_n_epoch: 4
+  gradient_clip_val: 0.5
+  max_epochs: 100

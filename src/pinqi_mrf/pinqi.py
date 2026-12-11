@@ -515,8 +515,7 @@ class PINQI(torch.nn.Module):
                 lambda_image = torch.zeros_like(lambda_image)
                 image_reg = images[-1]
             signal_target = signal
-            if iteration > 0 and not self.use_signal_feedback:
-                # The first signal target comes from initialization, not from a parameter fit.
+            if not self.use_signal_feedback and (iteration > 0 or self.config.parameter_prior != 'map'):
                 lambda_q = torch.zeros_like(lambda_q)
                 signal_target = images[-1]
             images.extend(
@@ -581,6 +580,9 @@ class PINQI(torch.nn.Module):
             images = [image * phase[:, None].conj() for image in images]
             csm_output = csm_output * einops.rearrange(phase, 'batch z 1 y x -> batch 1 z y x')
         if input_scale is not None:
-            m0_scale = mr2.utils.unsqueeze_at(input_scale.reciprocal(), dim=1, n=parameters[-1][0].ndim - 1)
+            inv_scale = input_scale.reciprocal()
+            img_scale = mr2.utils.unsqueeze_at(inv_scale, dim=1, n=images[-1].ndim - 1)
+            images = [image * img_scale for image in images]
+            m0_scale = mr2.utils.unsqueeze_at(inv_scale, dim=1, n=parameters[-1][0].ndim - 1)
             parameters = [(parameter[0] * m0_scale, *parameter[1:]) for parameter in parameters]
         return images, parameters, csm_output

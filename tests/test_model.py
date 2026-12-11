@@ -510,3 +510,67 @@ def test_modl_unet_denoiser_forward() -> None:
     out = model(adjoint, identity)
     assert out.shape == adjoint.shape
     assert torch.isfinite(torch.view_as_real(out)).all()
+
+
+def test_modl_unet_cascade_image_and_parameter_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decoupled MoDL->UNet cascade computes both image and parameter losses and trains both nets."""
+    from pinqi_mrf.supervised import SupervisedModule
+
+    monkeypatch.setattr(torch, 'compile', lambda module: module)
+    with torch._dynamo.config.patch(disable=True):
+        module = SupervisedModule(
+            acquisition=AcquisitionConfig(
+                n_subspace_coefficients=2,
+                image_size=8,
+                n_readout_samples=8,
+                n_coils=2,
+                n_compressed_coils=2,
+                n_timepoints=3,
+                relaxation_bounds=((0.1, 4.0), (0.01, 2.5)),
+                parameter_ranges=((-0.5, 0.5, 4), (-0.5, 0.5, 4)),
+                weight_scaling=False,
+            ),
+            pinqi=PINQIModelConfig(
+                parameter_prior='image',
+                use_image_net=True,
+                use_parameter_net=True,
+                use_dictionary_match=False,
+                use_signal_feedback=False,
+                spatial_regularization=True,
+                per_mode_regularization=True,
+                n_iterations=2,
+                n_features_image_net=(8, 16),
+                n_features_parameter_net=(8, 16),
+                initial_cg_iterations=2,
+                image_cg_iterations=2,
+                nonlinear_solver_batch_size=16,
+                phase_normalize_inputs=False,
+                normalize_inputs=True,
+            ),
+            loss=LossConfig(weights=(1.0,), relaxation_loss='log_l1', l1_weight=0.0, image_loss_weight=1.0),
+            signalmodel=DummyScalingSignalModel(),
+        )
+        module.subspace_gram = cast(Any, mr2.operators.IdentityOp())
+        module.subspace_gram_scale = None
+        logged: dict[str, torch.Tensor] = {}
+        monkeypatch.setattr(module, 'log', lambda name, value, **_kw: logged.__setitem__(name, value))
+        torch.manual_seed(0)
+        rhs = torch.randn(1, 2, 2, 1, 8, 8, dtype=torch.complex64)
+        csm = torch.ones(1, 2, 1, 8, 8, dtype=torch.complex64) / (2.0**0.5)
+        batch = {
+            'delics_rhs': rhs,
+            'delics': {
+                'csm': csm,
+                'm0': torch.ones(1, 8, 8, dtype=torch.complex64),
+                't1': torch.full((1, 8, 8), 1.0),
+                't2': torch.full((1, 8, 8), 0.1),
+                'mask': torch.ones(1, 8, 8, dtype=torch.bool),
+                'target_image': torch.randn(1, 2, 1, 1, 8, 8, dtype=torch.complex64),
+            },
+        }
+        loss = module.training_step(cast(Any, batch), 0)
+        assert torch.isfinite(loss)
+        assert 'train/delics_loss' in logged and 'train/image_loss' in logged
+        loss.backward()
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.pinqi.image_net.parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.pinqi.parameter_net.parameters())

@@ -140,11 +140,16 @@ class SupervisedModule(BaseModule):
                 raise ValueError('Full-frame preparation currently requires use_density_compensation=False.')
             if self._frame_preparation is None:
                 self._frame_preparation = DelicsFramePreparation(nufft, basis)
-            rhs, targets = self._frame_preparation(sample)
+            rhs, targets = self._frame_preparation(sample, return_projection=self.loss_config.image_loss_weight > 0)
         else:
             rhs = self.build_coil_rhs(sample['kspace'], acquisition, basis, nufft, coilwise=False)
             targets = {key: sample[key] for key in ('m0', 't1', 't2', 'mask', 'noise_std')}
-        rhs, targets['csm'] = self.compress_coils(rhs, self.estimate_initial_csm(rhs))
+        csm_initial = self.estimate_initial_csm(rhs)
+        if 'projection' in targets:
+            projection = targets.pop('projection')
+            denom = csm_initial.abs().square().sum(1, keepdim=True)[:, None].clamp_min(1e-8)
+            targets['target_image'] = (csm_initial[:, None].conj() * projection).sum(2, keepdim=True) / denom
+        rhs, targets['csm'] = self.compress_coils(rhs, csm_initial)
         # Neither the returned batch nor the preparation object keeps source frames.
         batch['delics'] = targets
         batch['delics_rhs'] = rhs
@@ -187,11 +192,18 @@ class SupervisedModule(BaseModule):
         reference = cast(BatchType, batch.pop('delics'))
         rhs = batch.pop('delics_rhs')
         csm = reference['csm']
-        _images, parameters, _csm = self(rhs, csm_initial=csm)
+        final_only = len(self.loss_config.weights) == 1
+        images, parameters, _csm = self(rhs, csm_initial=csm, final_parameters_only=final_only)
         delics_loss, _components = self.supervised_parameter_loss(parameters, reference)
-        del _images, parameters, _csm, rhs, csm, _components
         loss = delics_loss
         self.log('train/delics_loss', delics_loss, on_epoch=True, batch_size=len(reference['mask']))
+        if self.loss_config.image_loss_weight > 0 and 'target_image' in reference:
+            target_image = cast(torch.Tensor, reference['target_image'])
+            target_rms = target_image.abs().square().mean(dim=(1, 2, 3, 4, 5), keepdim=True).sqrt().clamp_min(1e-8)
+            image_loss = torch.view_as_real((images[-1] - target_image) / target_rms).abs().mean()
+            loss = loss + self.loss_config.image_loss_weight * image_loss
+            self.log('train/image_loss', image_loss, on_epoch=True, batch_size=len(reference['mask']))
+        del images, parameters, _csm, rhs, csm, _components
         if self.hparams.brainweb_loss_weight:
             synthetic = batch.pop('synthetic')
             rhs_synthetic = batch.pop('synthetic_rhs')

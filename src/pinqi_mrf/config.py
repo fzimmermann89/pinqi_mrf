@@ -132,6 +132,9 @@ class LossConfig(ConfigModel):
     ssim_weight: float = Field(default=0.0, ge=0.0)
     """Optional auxiliary SSIM loss weight on final relaxation maps."""
 
+    image_loss_weight: float = Field(default=0.0, ge=0.0)
+    """Optional weight on normalized subspace image L1 loss against full-frame projections."""
+
 
 class PINQIModelConfig(ConfigModel):
     """Architecture and unrolled-solver settings for PINQI."""
