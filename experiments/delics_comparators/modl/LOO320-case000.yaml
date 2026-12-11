@@ -6,11 +6,10 @@ data:
   frame_folder: data/delics/frames
   frame_coils: 8
   frame_timepoints: 320
-  # One training noise level, equal to the evaluation level.
   frame_noise:
-  - 0.008
-  - 0.008
-  delics_batch_size: 1
+  - 0.002
+  - 0.01
+  delics_batch_size: 4
   num_workers: 4
   size: 256
   train_case_ids:

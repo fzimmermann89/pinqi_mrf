@@ -4,21 +4,25 @@ Reimplementation of the SVD variant (SCQ_S) of Fang et al., IEEE Trans Med Imagi
 doi:10.1109/TMI.2019.2899328. The adaptations to DELICS are listed in the README next to this file.
 """
 
+import copy
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import einops
 import lightning.pytorch as pl
 import mr2
 import torch
+from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import create_radial_trajectory
 from pinqi_mrf.data import DelicsRadialReferenceBatch
-from pinqi_mrf.delics_frames import DelicsFramePreparation
+from pinqi_mrf.delics_frames import DelicsFramePreparation, augment_delics_frames
 from pinqi_mrf.metrics import MapMetrics, evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
+from pinqi_mrf.train import make_one_cycle_lr, update_ema_weights
 
 
 class SpatialQuantificationUNet(torch.nn.Module):
@@ -109,6 +113,8 @@ class FangModule(pl.LightningModule):
         relaxation_bounds: tuple[tuple[float, float], ...] = ((0.02, 5.0), (0.01, 4.0)),
         parameter_ranges: tuple[tuple[float, float, int], ...] = ((-1.0, 1.0, 360), (-1.0, 1.0, 220)),
         lr: float = 2e-4,  # noqa: ARG002
+        ema_decay: float = 0.997,  # noqa: ARG002
+        augment: bool = True,  # noqa: ARG002
         n_features: int = 64,
         patch_size: int = 64,  # noqa: ARG002
         patches_per_slice: int = 4,  # noqa: ARG002
@@ -135,7 +141,11 @@ class FangModule(pl.LightningModule):
         parameter_ranges
             Grid of the common dictionary in normalized log coordinates; it determines the basis.
         lr
-            Initial Adam learning rate.
+            Peak Adam learning rate for the OneCycleLR schedule.
+        ema_decay
+            Exponential moving average decay rate.
+        augment
+            Apply canonical DELICS geometric and bias-field augmentation to training frames.
         n_features
             Number of full-resolution U-Net features.
         patch_size
@@ -170,6 +180,9 @@ class FangModule(pl.LightningModule):
         self.networks = torch.nn.ModuleList(
             SpatialQuantificationUNet(2 * n_subspace_coefficients, n_features) for _ in range(2)
         )
+        self.networks_ema = copy.deepcopy(self.networks)
+        self.networks_ema.requires_grad_(False)
+        self.networks_ema.eval()
         self._frame_prep: DelicsFramePreparation | None = None
         self._val_cache: dict[int, torch.Tensor] = {}
 
@@ -217,7 +230,8 @@ class FangModule(pl.LightningModule):
         return self._predict_from_features(self.features(kspace))
 
     def _predict_from_features(self, features: torch.Tensor) -> torch.Tensor:
-        scaled = torch.cat([network(features) for network in self.networks], dim=1)
+        networks = self.networks if self.training else self.networks_ema
+        scaled = torch.cat([network(features) for network in networks], dim=1)
         return scaled * scaled.new_tensor(self.hparams.output_scales)[:, None, None]
 
     @torch.no_grad()
@@ -228,17 +242,21 @@ class FangModule(pl.LightningModule):
             return batch
         sample = batch['delics']
         if self.hparams.use_toeplitz:
-            coils, targets = self._frame_preparation()(sample, augment=False)
+            coils, targets = self._frame_preparation()(sample, augment=self.hparams.augment)
             return {
                 'features': self._features_from_coils(coils),
                 **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')},
             }
-        frames = sample.pop('frames').to(torch.complex64)[:, :, :, None]
-        (kspace,) = self.nufft(frames)
+        if self.hparams.augment:
+            frames, targets = augment_delics_frames(sample)
+        else:
+            frames = sample.pop('frames').to(torch.complex64)
+            targets = sample
+        (kspace,) = self.nufft(frames[:, :, :, None])
         del frames
         # Complex standard normal samples have unit total variance.
-        kspace.add_(mr2.utils.unsqueeze_right(sample['noise_std'], kspace.ndim - 1) * torch.randn_like(kspace))
-        return {'features': self.features(kspace), **{key: sample[key] for key in ('t1', 't2', 'm0', 'mask')}}
+        kspace.add_(mr2.utils.unsqueeze_right(targets['noise_std'], kspace.ndim - 1) * torch.randn_like(kspace))
+        return {'features': self.features(kspace), **{key: targets[key] for key in ('t1', 't2', 'm0', 'mask')}}
 
     def training_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Minimize the masked relative difference on random, randomly flipped patches."""
@@ -314,12 +332,20 @@ class FangModule(pl.LightningModule):
             self._frame_prep = None
         super().teardown(stage)
 
+    def optimizer_step(
+        self,
+        epoch: int,
+        batch_idx: int,
+        optimizer: torch.optim.Optimizer | LightningOptimizer,
+        optimizer_closure: Callable[[], Any] | None = None,
+    ) -> None:
+        """Run an optimizer update and refresh EMA weights."""
+        super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        update_ema_weights(self.networks, self.networks_ema, self.hparams.ema_decay)
+
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
-        """Use Adam with a constant rate for half of the epochs, then a linear decay towards zero."""
+        """Use Adam with canonical 10% warmup and cosine OneCycleLR decay."""
         optimizer = torch.optim.Adam(self.networks.parameters(), lr=self.hparams.lr, betas=(0.5, 0.999))
-        n_epochs = cast(int, self.trainer.max_epochs)
-        n_constant = n_epochs // 2
-        scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, lambda epoch: 1.0 - max(0, epoch - n_constant) / (n_epochs - n_constant)
+        return make_one_cycle_lr(
+            optimizer, self.hparams.lr, int(self.trainer.estimated_stepping_batches), cycle_momentum=False
         )
-        return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'epoch'}}

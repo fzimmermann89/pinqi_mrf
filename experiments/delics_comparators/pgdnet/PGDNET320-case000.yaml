@@ -1,7 +1,7 @@
 # PGD-Net, fold with case000 held out. Data and signal-model sections equal LOO320-case000.yaml
 # of the PINQI experiment, apart from the batch size of one used in the paper.
 data:
-  delics_batch_size: 1
+  delics_batch_size: 4
   folder: data/delics/radial
   frame_coils: 8
   frame_folder: data/delics/frames
@@ -56,8 +56,19 @@ model:
       - 220
   pinqi:
     nonlinear_solver_batch_size: 2048
+  ema:
+    decay: 0.997
+    eval: true
+    update_interval: 1
+  loss:
+    l1_weight: 0.0
+    ssim_weight: 0.0
+    weights:
+    - 1.0
+    relaxation_loss: log_l1
   optimizer:
-    lr: 0.001
+    lr: 0.0006
+    weight_decay: 0.001
   decoder_checkpoint: checkpoints/pgdnet-decoder-320.pt
   encoder_checkpoint: null
   n_stages: 5

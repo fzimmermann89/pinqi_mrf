@@ -2,7 +2,7 @@
 # The data section equals that of experiments/delics/folds/case000.yaml.
 data:
   brainweb_loss_weight: 0.0
-  delics_batch_size: 2
+  delics_batch_size: 4
   folder: data/delics/radial
   frame_coils: 8
   frame_folder: data/delics/frames
@@ -53,11 +53,11 @@ model:
   - - -1.0
     - 1.0
     - 220
-  # Fang et al.: Adam, 2e-4, patches of 64x64, batches of 32 (2 slices x 16 patches -> 4x less frame I/O).
+  # 4 slices x 8 patches = 32 patches per batch with unified DELICS augmentation, warmup and EMA.
   lr: 0.0002
   n_features: 64
   patch_size: 64
-  patches_per_slice: 16
+  patches_per_slice: 8
   output_scales:
   - 5.0
   - 0.5

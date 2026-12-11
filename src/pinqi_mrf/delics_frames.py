@@ -200,6 +200,33 @@ def _warp(data: torch.Tensor, transform: _Transform, *, nearest: bool = False) -
     return data
 
 
+@torch.no_grad()
+def augment_delics_frames(sample: DelicsFrameBatch) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Apply canonical DELICS geometric and bias-field augmentation to full coil frames."""
+    frames = sample.pop('frames').to(torch.complex64)
+    targets = {key: sample[key].clone() for key in ('m0', 't1', 't2', 'mask')}
+    targets['noise_std'] = sample['noise_std']
+    for index in range(len(frames)):
+        transform = _draw_transform((frames.shape[-2], frames.shape[-1]), frames.device)
+        m0 = _warp(sample['m0'][index][None, None], transform)[0, 0]
+        maps = torch.stack((sample['t1'][index], sample['t2'][index], sample['mask'][index]))
+        t1, t2, mask = _warp(maps[None], transform, nearest=True)[0].unbind()
+        mask = mask.bool()
+        field = sample['bias_field'][index]
+        if mask.any():
+            field = field - field[mask].mean()
+            field = (field / field[mask].abs().max().clamp_min(1e-6)).clamp(-1, 1)
+        else:
+            field = torch.zeros_like(field)
+        multiplier = 1 + sample['bias_strength'][index] * field
+        targets['m0'][index] = m0 * multiplier
+        targets['t1'][index], targets['t2'][index], targets['mask'][index] = t1, t2, mask
+        for start in range(0, frames.shape[1], 32):
+            chunk = slice(start, start + 32)
+            frames[index, chunk] = _warp(frames[index, chunk], transform) * multiplier
+    return frames, targets
+
+
 class DelicsFramePreparation:
     """Build a subspace RHS without retaining time images or synthesizing signal k-space.
 

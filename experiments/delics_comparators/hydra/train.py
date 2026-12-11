@@ -11,7 +11,8 @@ from hydra_mrf import HydraMapper
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
 
-from pinqi_mrf.signal_models import ReleasedDelics
+from pinqi_mrf.parameters import LogRelaxationTransform
+from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
 
 
 @torch.no_grad()
@@ -78,6 +79,9 @@ def main() -> None:
         for offset in (0, recipe['grid_step_ms'] // 2)
     ]
     dictionary, labels = (torch.cat(tensors) for tensors in zip(*grids, strict=True))
+    noise_std = float(recipe.get('noise_std', 0.0))
+    use_subspace_noise = noise_std > 0 and bool(config['hydra']['restoration'].get('subspace_projection', True))
+    n_subspace = int(acquisition['n_subspace_coefficients']) if use_subspace_noise else 0
     mapper = HydraMapper(
         n_timepoints=acquisition['n_timepoints'],
         lr=recipe['lr'],
@@ -85,7 +89,18 @@ def main() -> None:
         lr_decay_epochs=recipe['lr_decay_epochs'],
         kernel_weight_decay=recipe['kernel_weight_decay'],
         head_max_norm=recipe['head_max_norm'],
+        noise_std=noise_std,
+        n_subspace_coefficients=n_subspace,
     )
+    if use_subspace_noise:
+        subspace = SubspaceLookup(
+            signalmodel=delics,
+            n_subspace_coefficients=n_subspace,
+            parameter_transform=LogRelaxationTransform(bounds=tuple(map(tuple, acquisition['relaxation_bounds']))),
+            parameter_ranges=tuple(map(tuple, acquisition['parameter_ranges'])),
+            n_timepoints=acquisition['n_timepoints'],
+        )
+        mapper.subspace_basis.copy_(subspace.pca.compression_matrix.mH.reshape(-1, n_subspace))
     imaginary_fraction, reference_correlation = mapper.set_phase_reference(dictionary)
     if not math.isfinite(reference_correlation) or reference_correlation < 1e-6:
         raise ValueError(f'The HYDRA phase reference is undefined for some fingerprints ({reference_correlation:g}).')

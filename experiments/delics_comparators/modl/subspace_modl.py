@@ -7,8 +7,9 @@ taken from the unlicensed author repository. See ``README.md`` for the
 published behavior and every adaptation.
 """
 
+import copy
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,15 +17,18 @@ import einops
 import lightning.pytorch as pl
 import mr2
 import torch
+from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.acquisition import RADIAL_GOLDEN_ANGLE, create_radial_trajectory
 from pinqi_mrf.baseline import BaselineReconstruction
 from pinqi_mrf.data import DelicsRadialReferenceBatch
-from pinqi_mrf.delics_frames import DelicsFramePreparation
+from pinqi_mrf.delics_frames import DelicsFramePreparation, augment_delics_frames
 from pinqi_mrf.metrics import evaluate_map, parameter_mask
 from pinqi_mrf.parameters import LogRelaxationTransform
 from pinqi_mrf.pinqi import ParameterTuple
 from pinqi_mrf.signal_models import ReleasedDelics, SubspaceLookup
+from pinqi_mrf.train import make_one_cycle_lr, update_ema_weights
 
 
 class SubspaceMoDL(torch.nn.Module):
@@ -178,6 +182,9 @@ class MoDLModule(pl.LightningModule):
         cg_iterations: int = 10,
         cg_tolerance: float = 1e-5,
         lr: float = 1e-3,  # noqa: ARG002
+        weight_decay: float = 1e-3,  # noqa: ARG002
+        ema_decay: float = 0.997,  # noqa: ARG002
+        augment: bool = True,  # noqa: ARG002
         initial_checkpoint: Path | None = None,  # noqa: ARG002
         csm_estimation_iterations: int = 10,  # noqa: ARG002
         csm_estimation_smoothing_width: int = 11,  # noqa: ARG002
@@ -217,7 +224,13 @@ class MoDLModule(pl.LightningModule):
         cg_tolerance
             Relative CG tolerance.
         lr
-            Adam learning rate.
+            Peak AdamW learning rate for the OneCycleLR schedule.
+        weight_decay
+            AdamW weight decay.
+        ema_decay
+            Exponential moving average decay rate.
+        augment
+            Apply canonical DELICS geometric and bias-field augmentation to training frames.
         initial_checkpoint
             Checkpoint of the single-iteration model of the same fold, used at the start of a fit.
         csm_estimation_iterations
@@ -259,6 +272,9 @@ class MoDLModule(pl.LightningModule):
             denoiser=denoiser,
             unet_features=unet_features,
         )
+        self.modl_ema = copy.deepcopy(self.modl)
+        self.modl_ema.requires_grad_(False)
+        self.modl_ema.eval()
         # Device-bound operators, kept outside the module tree and hence outside checkpoints.
         self.operators: dict[str, mr2.operators.LinearOperator] = {}
         self.basis: torch.Tensor | None = None
@@ -313,9 +329,12 @@ class MoDLModule(pl.LightningModule):
         if path is not None and self.trainer.ckpt_path is None:
             checkpoint = torch.load(path, map_location='cpu', weights_only=False)
             state = checkpoint['state_dict']
+            prefix = 'modl_ema.' if any(name.startswith('modl_ema.') for name in state) else 'modl.'
             self.modl.load_state_dict(
-                {name.removeprefix('modl.'): value for name, value in state.items() if name.startswith('modl.')}
+                {name.removeprefix(prefix): value for name, value in state.items() if name.startswith(prefix)}
             )
+            self.modl_ema.load_state_dict(self.modl.state_dict())
+            self.modl_ema.eval()
         self.setup_acquisition()
 
     def on_validation_start(self) -> None:
@@ -364,7 +383,8 @@ class MoDLModule(pl.LightningModule):
         (adjoint,) = sensitivity.H(coil_adjoint)
         scale = self.encoding_scale.reciprocal()
         normal_operator = scale * (sensitivity.H @ self.operators['gram'] @ sensitivity)
-        return self.modl(adjoint * scale, normal_operator)
+        model = self.modl if self.training else self.modl_ema
+        return model(adjoint * scale, normal_operator)
 
     @torch.no_grad()
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
@@ -380,12 +400,18 @@ class MoDLModule(pl.LightningModule):
             return batch
         sample = batch['delics']
         if self.frame_preparation is not None:
-            coil_adjoint, targets = self.frame_preparation(sample, augment=False, return_projection=True)
+            coil_adjoint, targets = self.frame_preparation(sample, augment=self.hparams.augment, return_projection=True)
             return {'coil_adjoint': coil_adjoint, 'projection': targets['projection']}
-        frames = sample['frames'].to(torch.complex64)[:, :, :, None]
+        if self.hparams.augment:
+            frames, targets = augment_delics_frames(sample)
+            noise_std = targets['noise_std']
+        else:
+            frames = sample['frames'].to(torch.complex64)
+            noise_std = sample['noise_std']
+        frames = frames[:, :, :, None]
         (kspace,) = self.operators['frame_fourier'](frames)
         # Complex standard normal samples have unit total variance.
-        kspace = kspace + mr2.utils.unsqueeze_right(sample['noise_std'], kspace.ndim - 1) * torch.randn_like(kspace)
+        kspace = kspace + mr2.utils.unsqueeze_right(noise_std, kspace.ndim - 1) * torch.randn_like(kspace)
         (coil_adjoint,) = self.operators['encoding'].H(kspace[:, : self.hparams.n_timepoints].squeeze(-2))
         projection = torch.einsum('tk,btczyx->bkczyx', self.basis.conj(), frames)  # type: ignore[union-attr]
         return {'coil_adjoint': coil_adjoint, 'projection': projection}
@@ -432,6 +458,20 @@ class MoDLModule(pl.LightningModule):
             self.frame_preparation.close()
         super().teardown(stage)
 
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        """Use Adam for the CNN and the regularization weight."""
-        return torch.optim.Adam(self.parameters(), lr=self.hparams.lr)
+    def optimizer_step(
+        self,
+        epoch: int,
+        batch_idx: int,
+        optimizer: torch.optim.Optimizer | LightningOptimizer,
+        optimizer_closure: Callable[[], Any] | None = None,
+    ) -> None:
+        """Run an optimizer update and refresh EMA weights."""
+        super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        update_ema_weights(self.modl, self.modl_ema, self.hparams.ema_decay)
+
+    def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
+        """Use AdamW with canonical 10% warmup and cosine OneCycleLR decay."""
+        optimizer = torch.optim.AdamW(
+            self.modl.parameters(), lr=self.hparams.lr, weight_decay=self.hparams.weight_decay
+        )
+        return make_one_cycle_lr(optimizer, self.hparams.lr, int(self.trainer.estimated_stepping_batches))

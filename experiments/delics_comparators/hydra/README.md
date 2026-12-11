@@ -5,11 +5,15 @@ Two-stage HYDRA (Song, Eldar, Mazor, Rodrigues, *Med. Phys.* 46(11), 2019,
 on the 2D 256×256 DELICS data: 320 radial echoes after two preparatory trains, eight compressed coils,
 ten held-out-subject folds.
 
-1. **Signature restoration.** Global nuclear-norm regularized least squares for the full voxel × 320
-   signature matrix, without a dictionary or temporal subspace, by accelerated proximal gradient
-   descent with singular-value soft-thresholding and explicit forward and adjoint NUFFTs.
+1. **Signature restoration.** Nuclear-norm regularized least squares in the orthonormal 10-D temporal
+   subspace (`subspace_projection: true`, matching the authors' non-Cartesian `HYDRA_Step1_Spiral`
+   driver `florAlgSpiral_SaveMem.m` / `minNucSpiral.m`), solved by 20 accelerated proximal gradient
+   steps with the shared subspace Toeplitz Gram. Setting `subspace_projection: false` reproduces the
+   Cartesian dictionary-free path (`minNuc_NoDictProj.m`), which collapses to rank 1 at 1 spoke/echo.
 2. **Parameter restoration.** The nonlocal residual 1D CNN maps each voxel's real, L2-normalized
-   320-echo signature to T1 and T2. It is trained on simulated fingerprints only.
+   320-echo signature to T1 and T2, clamped to the dictionary relaxation bounds as in the released
+   test script (`MRF_FullNL_ResCNN_T1T2_L1000_Test.py`). It is trained on simulated fingerprints only,
+   with optional subspace-projected noise augmentation (`noise_std: 0.3`).
 
 This is one table row. The global low-rank step belongs to HYDRA; there is no separate LLR row.
 
@@ -92,13 +96,17 @@ projection onto the dictionary was removed. The repository contains two routes:
 | Iterations, momentum, rank cap | 100, FISTA sequence, none (`r = L`) | 20, FISTA sequence, none |
 | μ, threshold | 1, 5 | 1, 5 |
 
-This comparator follows the paper and the Cartesian route: no dictionary, no temporal subspace, no
-rank cap, exact adjoint, 100 accelerated steps from zero. The spiral route was not chosen because it
-contradicts the paper on the projection and depends on SPURS, an approximate inverse that MR2 does not
-provide. An exact radial adjoint is not a substitute for it, and a ten-coefficient basis is not the
-unconstrained low-rank model. Neither repository route uses a Toeplitz normal operator, so every
-gradient here applies one explicit NUFFT and one explicit adjoint NUFFT per echo. The solver is MR2's
-`pgd` with `L2NormSquared` and `NuclearNorm`, whose objective and proximal map equal `proj_rank.m`.
+By default (`subspace_projection: true`) this comparator follows the authors' non-Cartesian spiral
+route (`florAlgSpiral_SaveMem.m` → `minNucSpiral.m`): 20 FISTA steps from zero with dictionary-subspace
+projection onto the shared 10-D SVD basis and nuclear-norm soft-thresholding, using our exact radial
+subspace Toeplitz Gram instead of SPURS. Setting `subspace_projection: false` selects the Cartesian
+dictionary-free route (`minNuc_NoDictProj.m`, 100 explicit NUFFT steps via MR2's `pgd`), which collapses
+to a rank-1 constant map at 1 spoke/echo (`0.39%` sampling per frame vs. 9–15% in the paper).
+
+For Stage 2, the default config uses the paper's `batch_size: 256` with the released script's
+`lr: 1e-3` (×0.1 every 10 epochs) and adds subspace-projected training noise (`noise_std: 0.3`,
+adapted for noisy 1-spoke DELICS; set `0.0` for the noise-free script recipe). Predictions are clamped
+to `relaxation_bounds` as in `MRF_FullNL_ResCNN_T1T2_L1000_Test.py`.
 
 **Stage 2.** The network follows `MRF_FullNL_ResCNN_T1T2_L1000_Train.py` and `TrainedModel/model.json`
 layer by layer: two 21-tap convolutions with 16 channels; three blocks of max-pooling by 2, 1×1

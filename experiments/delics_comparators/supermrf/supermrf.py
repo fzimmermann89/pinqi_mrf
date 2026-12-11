@@ -4,6 +4,7 @@ Independent reimplementation from the paper text and Figure 1; no author code wa
 See ``README.md`` in this directory for provenance, adaptations and open ambiguities.
 """
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -19,8 +20,8 @@ from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 from mr2.utils.filters import uniform_filter
 
 from pinqi_mrf.data import DelicsRadialReferenceBatch
-from pinqi_mrf.delics_frames import DelicsFramePreparation
-from pinqi_mrf.train import BaseModule
+from pinqi_mrf.delics_frames import DelicsFramePreparation, augment_delics_frames
+from pinqi_mrf.train import BaseModule, make_one_cycle_lr, update_ema_weights
 
 
 class SuperMRFNet(torch.nn.Module):
@@ -128,6 +129,7 @@ class SuperMRFModule(BaseModule):
         lr_decay_epoch_fraction: float = 0.8,
         lr_decay_factor: float = 0.2,
         use_toeplitz: bool = True,
+        augment: bool = True,
         **kwargs: object,
     ) -> None:
         r"""Initialize SuperMRF on the shared signal model, trajectory and validation metrics.
@@ -148,6 +150,8 @@ class SuperMRFModule(BaseModule):
             Factor of the learning-rate reduction.
         use_toeplitz
             Use DCF-weighted Toeplitz operators and batched cuFINUFFT frame preparation instead of explicit NUFFTs.
+        augment
+            Apply canonical DELICS geometric and bias-field augmentation to training frames.
         **kwargs
             Arguments of the shared base module. Signal model, trajectory, coil calibration,
             ``lr`` and ``weight_decay`` are used; PINQI network, loss and EMA arguments are not.
@@ -164,11 +168,15 @@ class SuperMRFModule(BaseModule):
                 'lr_decay_epoch_fraction': lr_decay_epoch_fraction,
                 'lr_decay_factor': lr_decay_factor,
                 'use_toeplitz': use_toeplitz,
+                'augment': augment,
             }
         )
         # Built by the shared base class, but neither trained, stored nor called here.
         del self.pinqi, self.pinqi_ema, self.baseline
         self.net = SuperMRFNet(2 * n_input_coefficients, 4, n_features)
+        self.net_ema = copy.deepcopy(self.net)
+        self.net_ema.requires_grad_(False)
+        self.net_ema.eval()
         # Normalization of T1 (s), T2 (s) and |M0|, set from training references and stored in the checkpoint.
         self.register_buffer('scales', torch.full((3,), torch.nan))
         self._encoding: _SuperMRFEncoding | None = None
@@ -285,7 +293,8 @@ class SuperMRFModule(BaseModule):
         if not torch.isfinite(self.scales).all():
             raise RuntimeError('The map normalization is unset; fit the model or load a trained checkpoint.')
         channels = einops.rearrange(torch.view_as_real(image), 'batch coeff y x complex -> batch (coeff complex) y x')
-        t1, t2, m0_real, m0_imag = self.net(channels).unbind(1)
+        network = self.net if self.training else self.net_ema
+        t1, t2, m0_real, m0_imag = network(channels).unbind(1)
         return torch.complex(m0_real, m0_imag), t1 * self.scales[0], t2 * self.scales[1]
 
     def synthesize(self, m0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
@@ -350,11 +359,21 @@ class SuperMRFModule(BaseModule):
             if self.hparams.use_toeplitz:
                 if self._frame_prep is None:
                     self._frame_prep = DelicsFramePreparation(enc.nufft, enc.basis, weight=enc.dcf_weight)
-                rhs, _ = self._frame_prep(sample, augment=False)
+                rhs, targets = self._frame_prep(sample, augment=self.hparams.augment)
+                for key in ('m0', 't1', 't2', 'mask'):
+                    sample[key] = targets[key]
                 sample['coil_images'] = rhs / enc.gain
             else:
-                (kspace,) = enc.nufft(sample.pop('frames').to(torch.complex64)[:, :, :, None])
-                sample['kspace'] = kspace + sample['noise_std'].reshape(-1, 1, 1, 1, 1, 1) * torch.randn_like(kspace)
+                if self.hparams.augment:
+                    frames, targets = augment_delics_frames(sample)
+                    for key in ('m0', 't1', 't2', 'mask'):
+                        sample[key] = targets[key]
+                    noise_std = targets['noise_std']
+                else:
+                    frames = sample.pop('frames').to(torch.complex64)
+                    noise_std = sample['noise_std']
+                (kspace,) = enc.nufft(frames[:, :, :, None])
+                sample['kspace'] = kspace + noise_std.reshape(-1, 1, 1, 1, 1, 1) * torch.randn_like(kspace)
         return batch
 
     def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor:
@@ -439,8 +458,10 @@ class SuperMRFModule(BaseModule):
         optimizer: torch.optim.Optimizer | LightningOptimizer,
         optimizer_closure: Callable[[], Any] | None = None,
     ) -> None:
-        """Update the weights without the EMA of the shared PINQI module."""
+        """Run an optimizer update and refresh EMA weights."""
         pl.LightningModule.optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure)
+        if (self.global_step + 1) % self.ema_config.update_interval == 0:
+            update_ema_weights(self.net, self.net_ema, self.ema_config.decay)
 
     def teardown(self, stage: str) -> None:
         """Release cached validation inputs and native cuFINUFFT plans."""
@@ -450,13 +471,11 @@ class SuperMRFModule(BaseModule):
         super().teardown(stage)
 
     def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
-        """Use Adam with L2 weight decay and one late learning-rate step, as published."""
-        optimizer = torch.optim.Adam(
+        """Use AdamW with canonical 10% warmup and cosine OneCycleLR decay."""
+        optimizer = torch.optim.AdamW(
             self.net.parameters(),
             lr=self.optimizer_config.lr,
             betas=(0.9, 0.999),
             weight_decay=self.optimizer_config.weight_decay,
         )
-        milestone = round(self.hparams.lr_decay_epoch_fraction * cast(int, self.trainer.max_epochs))
-        scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, [milestone], gamma=self.hparams.lr_decay_factor)
-        return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'epoch'}}
+        return make_one_cycle_lr(optimizer, self.optimizer_config.lr, int(self.trainer.estimated_stepping_batches))

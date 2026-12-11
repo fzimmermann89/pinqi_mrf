@@ -81,6 +81,39 @@ DEFAULT_OPTIMIZER = OptimizerConfig()
 DEFAULT_LOSS = LossConfig()
 
 
+@torch.no_grad()
+def update_ema_weights(student: torch.nn.Module, ema: torch.nn.Module, decay: float) -> None:
+    """Update exponential moving average weights and buffers from a student module."""
+    student_state = student.state_dict()
+    for key, ema_value in ema.state_dict().items():
+        student_value = student_state[key].detach().to(ema_value.device)
+        if torch.is_floating_point(ema_value) or torch.is_complex(ema_value):
+            ema_value.mul_(decay).add_(student_value, alpha=1.0 - decay)
+        else:
+            ema_value.copy_(student_value)
+    ema.eval()
+
+
+def make_one_cycle_lr(
+    optimizer: torch.optim.Optimizer,
+    max_lr: float | list[float],
+    total_steps: int,
+    *,
+    cycle_momentum: bool = True,
+) -> OptimizerLRSchedulerConfig:
+    """Build the canonical 10% linear warmup + cosine OneCycleLR scheduler configuration."""
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=max_lr,
+        total_steps=max(1, int(total_steps)),
+        pct_start=0.1,
+        div_factor=20,
+        final_div_factor=300,
+        cycle_momentum=cycle_momentum,
+    )
+    return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
+
+
 class BaseModule(pl.LightningModule):
     """Shared reconstruction plumbing for PINQI-MRF training regimes."""
 
@@ -205,16 +238,7 @@ class BaseModule(pl.LightningModule):
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
         if (self.global_step + 1) % self.ema_config.update_interval:
             return
-        with torch.no_grad():
-            student_state = self.pinqi.state_dict()
-            ema_state = self.pinqi_ema.state_dict()
-            for key, ema_value in ema_state.items():
-                student_value = student_state[key].detach().to(ema_value.device)
-                if torch.is_floating_point(ema_value) or torch.is_complex(ema_value):
-                    ema_value.mul_(self.ema_config.decay).add_(student_value, alpha=1.0 - self.ema_config.decay)
-                else:
-                    ema_value.copy_(student_value)
-        self.pinqi_ema.eval()
+        update_ema_weights(self.pinqi, self.pinqi_ema, self.ema_config.decay)
 
     def setup_acquisition(self) -> None:
         """Create fixed acquisition operators on the active device."""
@@ -881,24 +905,19 @@ class BaseModule(pl.LightningModule):
             ],
             betas=(0.9 if opt_cfg.adam_beta1 is None else opt_cfg.adam_beta1, 0.999),
         )
-        scheduler: torch.optim.lr_scheduler.LRScheduler
         if opt_cfg.lr_schedule == 'warmup_constant':
             scheduler = torch.optim.lr_scheduler.LinearLR(
                 optimizer,
                 start_factor=1 / 20,
                 total_iters=max(1, int(self.trainer.estimated_stepping_batches * 0.1)),
             )
-        else:
-            scheduler = torch.optim.lr_scheduler.OneCycleLR(
-                optimizer,
-                max_lr=[lr, scalar_lr],
-                total_steps=int(self.trainer.estimated_stepping_batches),
-                pct_start=0.1,
-                div_factor=20,
-                final_div_factor=300,
-                cycle_momentum=opt_cfg.adam_beta1 is None,
-            )
-        return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
+            return {'optimizer': optimizer, 'lr_scheduler': {'scheduler': scheduler, 'interval': 'step'}}
+        return make_one_cycle_lr(
+            optimizer,
+            [lr, scalar_lr],
+            int(self.trainer.estimated_stepping_batches),
+            cycle_momentum=opt_cfg.adam_beta1 is None,
+        )
 
 
 class LogLambdasCallback(pl.Callback):

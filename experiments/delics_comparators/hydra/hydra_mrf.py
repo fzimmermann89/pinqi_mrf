@@ -5,6 +5,8 @@ Med. Phys. 46(11), 2019 (arXiv:1902.02882), following the MIT-licensed author co
 https://github.com/P-Song/HYDRA (commit b91b3de). See ``README.md`` for all adaptations.
 """
 
+import math
+
 import lightning.pytorch as pl
 import mr2
 import torch
@@ -63,6 +65,65 @@ def low_rank_restoration(
         max_iterations=max_iterations,
     )
     return signatures
+
+
+@torch.no_grad()
+def subspace_low_rank_restoration(
+    rhs: torch.Tensor,
+    normal_op: mr2.operators.LinearOperator,
+    basis: torch.Tensor,
+    regularization: float,
+    stepsize: float = 0.9,
+    max_iterations: int = 100,
+) -> torch.Tensor:
+    r"""Restore temporal signatures with subspace-projected nuclear-norm FISTA (HYDRA non-Cartesian stage 1).
+
+    Follows the non-Cartesian route of ``HYDRA_Step1_Spiral`` (``florAlgSpiral_SaveMem.m`` / ``minNucSpiral.m``):
+    minimizes :math:`\frac{1}{2}\|A(C U^H) - y\|_2^2 + \lambda\|C\|_*` in the orthonormal temporal
+    subspace :math:`U` (where :math:`\|C U^H\|_* = \|C\|_*`), then expands :math:`X = C U^H`.
+    Assumes `normal_op` and `rhs` are scaled so that :math:`\|\text{normal\_op}\| \le 1`.
+
+    Parameters
+    ----------
+    rhs
+        Scaled subspace adjoint image :math:`A_U^H y / L` with shape `(batch, coeff, 1, 1, y, x)`.
+    normal_op
+        Scaled subspace normal operator :math:`A_U^H A_U / L`.
+    basis
+        Orthonormal temporal subspace basis :math:`U` with shape `(time, coeff)`.
+    regularization
+        Dimensionless :math:`\lambda`, relative to the largest singular value of `rhs` of each slice.
+    stepsize
+        Gradient step size :math:`\mu` in units of the reciprocal operator norm (at most 1).
+    max_iterations
+        Number of FISTA iterations.
+
+    Returns
+    -------
+        Restored complex signatures with shape `(batch, y * x, time)`.
+    """
+    batch, n_coeff, _, _, height, width = rhs.shape
+    rhs_matrix = rhs[:, :, 0, 0].flatten(-2).mT
+    weight = regularization * torch.linalg.matrix_norm(rhs_matrix, ord=2)[:, None, None]
+    prox = mr2.operators.functionals.NuclearNorm(weight=weight).prox if regularization > 0 else None
+
+    x_old = torch.zeros_like(rhs)
+    y = x_old
+    t_old = 1.0
+    x = x_old
+    for _ in range(max_iterations):
+        (normal_y,) = normal_op(y)
+        step = y - stepsize * (normal_y - rhs)
+        if prox is not None:
+            (x_mat,) = prox(step[:, :, 0, 0].flatten(-2).mT, sigma=stepsize)
+            x = x_mat.mT.reshape(batch, n_coeff, 1, 1, height, width)
+        else:
+            x = step
+        t = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t_old * t_old))
+        y = x + ((t_old - 1.0) / t) * (x - x_old)
+        x_old = x
+        t_old = t
+    return x[:, :, 0, 0].flatten(-2).mT @ basis.T
 
 
 class NonlocalBlock(torch.nn.Module):
@@ -175,6 +236,7 @@ class HydraMapper(pl.LightningModule):
 
     rotation: torch.Tensor
     phase_reference: torch.Tensor
+    subspace_basis: torch.Tensor
 
     def __init__(
         self,
@@ -184,6 +246,8 @@ class HydraMapper(pl.LightningModule):
         lr_decay_epochs: int = 10,  # noqa: ARG002
         kernel_weight_decay: float = 1e-4,  # noqa: ARG002
         head_max_norm: float = 3.0,  # noqa: ARG002
+        noise_std: float = 0.0,  # noqa: ARG002
+        n_subspace_coefficients: int = 0,
     ) -> None:
         """Initialize the mapper with the training recipe of the released script.
 
@@ -201,12 +265,20 @@ class HydraMapper(pl.LightningModule):
             Weight of the squared L2 penalty on the convolution kernels outside the nonlocal blocks.
         head_max_norm
             Max-norm constraint on the weights of each output unit.
+        noise_std
+            Maximum relative signature noise standard deviation drawn uniformly in ``[0, noise_std]``
+            during training. Zero disables noise augmentation.
+        n_subspace_coefficients
+            Number of subspace basis columns used to project training noise; zero uses full-echo noise.
         """
         super().__init__()
         self.save_hyperparameters()
         self.net = HydraNet()
         self.register_buffer('rotation', torch.ones((), dtype=torch.complex64))
         self.register_buffer('phase_reference', torch.zeros(n_timepoints))
+        self.register_buffer(
+            'subspace_basis', torch.zeros(n_timepoints, n_subspace_coefficients, dtype=torch.complex64)
+        )
 
     @torch.no_grad()
     def set_phase_reference(self, dictionary: torch.Tensor) -> tuple[float, float]:
@@ -290,9 +362,26 @@ class HydraMapper(pl.LightningModule):
         loss = torch.nn.functional.mse_loss(prediction, target) + self.hparams['kernel_weight_decay'] * penalty
         return prediction, loss
 
+    def _add_noise(self, signatures: torch.Tensor) -> torch.Tensor:
+        """Add random relative complex Gaussian noise (subspace-projected when a basis is set)."""
+        noise_std = float(self.hparams.get('noise_std', 0.0))
+        if noise_std <= 0:
+            return signatures
+        std = torch.rand(len(signatures), 1, device=signatures.device) * noise_std
+        if self.subspace_basis.shape[1] > 0:
+            n_coeff = self.subspace_basis.shape[1]
+            noise = (
+                torch.randn(len(signatures), n_coeff, dtype=signatures.dtype, device=signatures.device)
+                @ self.subspace_basis.T
+            ) / math.sqrt(n_coeff)
+        else:
+            noise = torch.randn_like(signatures) / math.sqrt(signatures.shape[-1])
+        return signatures + std * signatures.norm(dim=-1, keepdim=True) * noise
+
     def training_step(self, batch: tuple[torch.Tensor, torch.Tensor], _batch_idx: int) -> torch.Tensor:
-        """Minimize the regularized MSE."""
-        _, loss = self._loss(batch)
+        """Minimize the regularized MSE, with optional signature noise augmentation."""
+        signatures, target = batch
+        _, loss = self._loss((self._add_noise(signatures), target))
         self.log('train/loss', loss, on_epoch=True, prog_bar=True)
         return loss
 

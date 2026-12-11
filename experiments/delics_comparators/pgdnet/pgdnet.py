@@ -8,6 +8,7 @@ No code was taken from https://github.com/edongdongchen/PGD-Net, which carries n
 See ``README.md`` in this directory for the adaptations to the DELICS experiment.
 """
 
+import copy
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -18,11 +19,13 @@ import lightning.pytorch as pl
 import mr2
 import torch
 from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.pytorch.utilities.types import OptimizerLRSchedulerConfig
 
 from pinqi_mrf.data import BatchType
-from pinqi_mrf.delics_frames import DelicsFrameBatch, DelicsFramePreparation, _draw_transform, _warp
+from pinqi_mrf.delics_frames import DelicsFrameBatch, DelicsFramePreparation, augment_delics_frames
 from pinqi_mrf.pinqi import PINQI, ParameterTuple
 from pinqi_mrf.supervised import SupervisedModule
+from pinqi_mrf.train import make_one_cycle_lr, update_ema_weights
 
 
 class BlochDecoder(torch.nn.Module):
@@ -53,6 +56,12 @@ class BlochDecoder(torch.nn.Module):
         self.register_buffer('log_bounds', torch.tensor(bounds, dtype=torch.float32).log())
         self.register_buffer('scale', torch.ones(()))
 
+    def forward_normalized(self, t1_norm: torch.Tensor, t2_norm: torch.Tensor) -> torch.Tensor:
+        """Predict complex subspace coefficients from normalized log-time coordinates in ``[-1, 1]``."""
+        coords = torch.stack((t1_norm, t2_norm), dim=-1).clamp(-1.0, 1.0)
+        coefficients = self.net(coords).unflatten(-1, (-1, 2))
+        return torch.view_as_complex(coefficients.contiguous()).movedim(-1, 1)
+
     def forward(self, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
         """Predict complex subspace coefficients of unit proton density, divided by `scale`.
 
@@ -69,8 +78,8 @@ class BlochDecoder(torch.nn.Module):
         """
         lower, upper = self.log_bounds.unbind(-1)
         log_time = torch.stack((t1, t2), dim=-1).clamp_min(1e-6).log().clamp(lower, upper)
-        coefficients = self.net(2 * (log_time - lower) / (upper - lower) - 1).unflatten(-1, (-1, 2))
-        return torch.view_as_complex(coefficients.contiguous()).movedim(-1, 1)
+        coords = 2 * (log_time - lower) / (upper - lower) - 1
+        return self.forward_normalized(coords[..., 0], coords[..., 1])
 
 
 class PGDNet(torch.nn.Module):
@@ -122,7 +131,7 @@ class PGDNet(torch.nn.Module):
         self.register_buffer('map_scales', torch.tensor(map_scales))
 
     def proximal(self, image: torch.Tensor) -> tuple[torch.Tensor, ParameterTuple]:
-        """Map coefficient images to parameter maps and their fingerprints.
+        """Map coefficient images to normalized log-time parameter maps and their fingerprints.
 
         Parameters
         ----------
@@ -131,16 +140,16 @@ class PGDNet(torch.nn.Module):
 
         Returns
         -------
-            Coefficient images of the predicted maps, and complex proton density and T1 and T2
-            in seconds with shape `(batch, 1, 1, y, x)`. T1 and T2 are not yet clamped.
+            Coefficient images of the predicted maps, and ``(rho, t1_norm, t2_norm)`` with
+            shape `(batch, 1, 1, y, x)` where relaxation times are in normalized log coordinates.
         """
         channels = einops.rearrange(
             torch.view_as_real(image), 'batch coeff 1 1 y x complex -> batch (coeff complex) y x'
         )
         maps = einops.rearrange(self.encoder(channels.contiguous()), 'batch maps y x -> maps batch 1 1 y x')
-        t1, t2 = maps[0] * self.map_scales[0], maps[1] * self.map_scales[1]
+        t1_norm, t2_norm = maps[0], maps[1]
         rho = torch.complex(maps[2], maps[3])
-        return rho[:, None] * self.decoder(t1, t2), (rho, t1, t2)
+        return rho[:, None] * self.decoder.forward_normalized(t1_norm, t2_norm), (rho, t1_norm, t2_norm)
 
     @property
     def effective_step_sizes(self) -> torch.Tensor:
@@ -229,6 +238,9 @@ class PGDNetModule(SupervisedModule):
         """
         if kwargs.get('brainweb_loss_weight'):
             raise ValueError('PGD-Net does not support additional BrainWeb training.')
+        kwargs.setdefault(
+            'loss', {'weights': (1.0,), 'relaxation_loss': 'log_l1', 'l1_weight': 0.0, 'ssim_weight': 0.0}
+        )
         super().__init__(**kwargs)  # type: ignore[arg-type]
         # Initialization files are not needed to reload a module checkpoint.
         for name in ('decoder_checkpoint', 'encoder_checkpoint'):
@@ -254,10 +266,17 @@ class PGDNetModule(SupervisedModule):
         if encoder_checkpoint is not None:
             checkpoint = torch.load(encoder_checkpoint, map_location='cpu', weights_only=False)
             state = checkpoint['state_dict']
-            prefix = 'pgdnet.encoder.'
+            prefix = (
+                'pgdnet_ema.encoder.'
+                if any(key.startswith('pgdnet_ema.encoder.') for key in state)
+                else 'pgdnet.encoder.'
+            )
             self.pgdnet.encoder.load_state_dict(
                 {key.removeprefix(prefix): value for key, value in state.items() if key.startswith(prefix)}
             )
+        self.pgdnet_ema = copy.deepcopy(self.pgdnet)
+        self.pgdnet_ema.requires_grad_(False)
+        self.pgdnet_ema.eval()
         self.encoding: (
             tuple[
                 mr2.operators.NonUniformFastFourierOp,
@@ -285,8 +304,10 @@ class PGDNetModule(SupervisedModule):
         optimizer: torch.optim.Optimizer | LightningOptimizer,
         optimizer_closure: Callable[[], Any] | None = None,
     ) -> None:
-        """Update the weights without the exponential moving average of the PINQI module."""
+        """Run an optimizer update and refresh EMA weights."""
         pl.LightningModule.optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure)
+        if (self.global_step + 1) % self.ema_config.update_interval == 0:
+            update_ema_weights(self.pgdnet, self.pgdnet_ema, self.ema_config.decay)
 
     def setup_acquisition(self) -> None:
         """Create the explicit radial encoding operator and estimate its norm once."""
@@ -349,29 +370,10 @@ class PGDNetModule(SupervisedModule):
         """
         if self.encoding is None:
             raise RuntimeError('Acquisition operators have not been initialized.')
-        frames = sample.pop('frames').to(torch.complex64)
-        targets = {key: sample[key].clone() for key in ('m0', 't1', 't2', 'mask')}
-        for index in range(len(frames)):
-            transform = _draw_transform((frames.shape[-2], frames.shape[-1]), frames.device)
-            m0 = _warp(sample['m0'][index][None, None], transform)[0, 0]
-            maps = torch.stack((sample['t1'][index], sample['t2'][index], sample['mask'][index]))
-            t1, t2, mask = _warp(maps[None], transform, nearest=True)[0].unbind()
-            mask = mask.bool()
-            field = sample['bias_field'][index]
-            if mask.any():
-                field = field - field[mask].mean()
-                field = (field / field[mask].abs().max().clamp_min(1e-6)).clamp(-1, 1)
-            else:
-                field = torch.zeros_like(field)
-            multiplier = 1 + sample['bias_strength'][index] * field
-            targets['m0'][index] = m0 * multiplier
-            targets['t1'][index], targets['t2'][index], targets['mask'][index] = t1, t2, mask
-            for start in range(0, frames.shape[1], 32):
-                chunk = slice(start, start + 32)
-                frames[index, chunk] = _warp(frames[index, chunk], transform) * multiplier
+        frames, targets = augment_delics_frames(sample)
         (kspace,) = self.encoding[0](frames[:, :, :, None])
         # Complex standard normal samples have unit total variance.
-        kspace = kspace + torch.randn_like(kspace) * mr2.utils.unsqueeze_right(sample['noise_std'], kspace.ndim - 1)
+        kspace = kspace + torch.randn_like(kspace) * mr2.utils.unsqueeze_right(targets['noise_std'], kspace.ndim - 1)
         return kspace, targets
 
     def forward(  # type: ignore[override]
@@ -420,7 +422,8 @@ class PGDNetModule(SupervisedModule):
         scale = mr2.utils.unsqueeze_right(torch.quantile(magnitude, 0.99, dim=1).clamp_min(1e-12), 4)
         rhs = rhs_unscaled / scale[:, None]
         normal_op = (1.0 / norm) * (sensitivity.H @ gram @ sensitivity)
-        images, parameters, quad_terms = self.pgdnet(rhs, normal_op, compute_dc=compute_dc)
+        model = self.pgdnet if self.training else self.pgdnet_ema
+        images, parameters, quad_terms = model(rhs, normal_op, compute_dc=compute_dc)
         dc_losses: list[torch.Tensor] = []
         if compute_dc:
             if kspace is not None:
@@ -443,8 +446,8 @@ class PGDNetModule(SupervisedModule):
     def reconstruct(self, kspace: torch.Tensor) -> ParameterTuple:
         """Return M0 and normalized log-time T1 and T2 of PGD-Net, clamped to the relaxation bounds."""
         _, parameters, _, m0_scale = self(kspace, final_residual=False)
-        rho, t1, t2 = parameters[-1]
-        return (rho * m0_scale, *self.parameter_transform.physical_to_normalized(t1, t2))
+        rho, t1_norm, t2_norm = parameters[-1]
+        return (rho * m0_scale, t1_norm.clamp(-1.0, 1.0), t2_norm.clamp(-1.0, 1.0))
 
     def cg_control(self, kspace: torch.Tensor) -> ParameterTuple:
         """Reconstruct the same k-space with the CG and dictionary baseline of the PINQI experiment."""
@@ -474,12 +477,12 @@ class PGDNetModule(SupervisedModule):
 
         coil_rhs, csm, *baseline = self._cached_val(cache_key, _compute)
         _, parameters, _, m0_scale = self._forward_from_coil_rhs(coil_rhs, csm)
-        rho, t1, t2 = parameters[-1]
-        prediction = (rho * m0_scale, *self.parameter_transform.physical_to_normalized(t1, t2))
+        rho, t1_norm, t2_norm = parameters[-1]
+        prediction = (rho * m0_scale, t1_norm.clamp(-1.0, 1.0), t2_norm.clamp(-1.0, 1.0))
         return prediction, cast(ParameterTuple, tuple(baseline))
 
     def training_step(self, batch: dict[str, Any], _batch_idx: int) -> torch.Tensor | None:  # type: ignore[override]
-        """Compute Eq. 5 of the paper: map errors of the last stage and k-space errors of all stages."""
+        """Minimize PINQI's normalized log-time parameter loss on the last stage plus k-space DC."""
         reference = cast(BatchType, batch['delics'])
         compute_dc = self.hparams.data_consistency_weight != 0
         if 'delics_coil_rhs' in batch:
@@ -490,36 +493,29 @@ class PGDNetModule(SupervisedModule):
         else:
             _, parameters, dc_losses, m0_scale = self(batch['delics_kspace'], final_residual=compute_dc)
         data_consistency = sum(dc_losses) if dc_losses else m0_scale.new_zeros(())
-        mask = self._parameter_mask(reference['mask'].bool(), reference['t1'], reference['t2'], reference['m0'])
-        if not mask.any():
-            return None
-        rho, t1, t2 = (parameter.squeeze(1, 2) for parameter in parameters[-1])
-        scale_t1, scale_t2 = self.pgdnet.map_scales
-        losses = {
-            't1': torch.nn.functional.mse_loss(t1[mask] / scale_t1, reference['t1'][mask] / scale_t1),
-            't2': torch.nn.functional.mse_loss(t2[mask] / scale_t2, reference['t2'][mask] / scale_t2),
-            'rho': torch.nn.functional.mse_loss(
-                rho.abs(), torch.nan_to_num(reference['m0'].abs(), posinf=0.0) / m0_scale.squeeze(1, 2)
-            ),
-        }
-        loss = sum(weight * value for weight, value in zip(self.hparams.map_loss_weights, losses.values(), strict=True))
-        loss = loss + self.hparams.data_consistency_weight * data_consistency
+        rho, t1_norm, t2_norm = parameters[-1]
+        scaled_final: ParameterTuple = (rho * m0_scale, t1_norm, t2_norm)
+        param_loss, components = self.supervised_parameter_loss([scaled_final], reference)
+        loss = param_loss + self.hparams.data_consistency_weight * data_consistency
         if not torch.isfinite(loss):
             raise RuntimeError('Non-finite PGD-Net training loss.')
         self.log_dict(
             {
                 'train/loss': loss,
                 'train/data_consistency': data_consistency,
-                **{f'train/loss_{name}': value for name, value in losses.items()},
+                **{f'train/loss_{name}': value.detach() for name, value in components.items()},
                 **{f'parameter/step_size_{i}': value for i, value in enumerate(self.pgdnet.effective_step_sizes)},
             },
             on_epoch=True,
-            batch_size=len(mask),
+            batch_size=len(reference['mask']),
         )
         return loss
 
-    def configure_optimizers(self) -> torch.optim.Optimizer:
-        """Use Adam with one constant learning rate as in the paper."""
-        return torch.optim.Adam(
-            [parameter for parameter in self.parameters() if parameter.requires_grad], lr=self.optimizer_config.lr
+    def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
+        """Use AdamW with canonical 10% warmup and cosine OneCycleLR decay."""
+        optimizer = torch.optim.AdamW(
+            [parameter for parameter in self.pgdnet.parameters() if parameter.requires_grad],
+            lr=self.optimizer_config.lr,
+            weight_decay=self.optimizer_config.weight_decay,
         )
+        return make_one_cycle_lr(optimizer, self.optimizer_config.lr, int(self.trainer.estimated_stepping_batches))

@@ -12,7 +12,7 @@ import h5py
 import mr2
 import torch
 import yaml
-from hydra_mrf import HydraMapper, low_rank_restoration
+from hydra_mrf import HydraMapper, low_rank_restoration, subspace_low_rank_restoration
 
 from pinqi_mrf.data import DelicsRadialDataset
 from pinqi_mrf.pinqi import PINQI
@@ -49,16 +49,22 @@ def main() -> None:
     basis = module.signalmodel.pca.compression_matrix.mH
     basis = basis.reshape(basis.shape[-2:])
     n_timepoints, size = len(basis), module.acquisition_config.image_size
-    # Largest eigenvalue of the per-echo Fourier normal operator by power iteration with explicit
-    # transforms. With unit-norm sensitivities it bounds the gradient Lipschitz constant of stage 1.
-    with torch.no_grad():
-        generator = torch.Generator(device=module.device).manual_seed(42)
-        vector = torch.randn(
-            1, n_timepoints, 1, 1, size, size, dtype=torch.complex64, device=module.device, generator=generator
-        )
-        for _ in range(30):
-            (vector,) = nufft.H(*nufft(vector / vector.norm()))
-        lipschitz = float(vector.norm())
+    restoration_cfg = dict(settings['restoration'])
+    use_subspace = bool(restoration_cfg.pop('subspace_projection', True))
+    module.setup_acquisition()
+    if use_subspace:
+        lipschitz = float(module.subspace_gram_scale)
+    else:
+        # Largest eigenvalue of the per-echo Fourier normal operator by power iteration with explicit
+        # transforms. With unit-norm sensitivities it bounds the gradient Lipschitz constant of stage 1.
+        with torch.no_grad():
+            generator = torch.Generator(device=module.device).manual_seed(42)
+            vector = torch.randn(
+                1, n_timepoints, 1, 1, size, size, dtype=torch.complex64, device=module.device, generator=generator
+            )
+            for _ in range(30):
+                (vector,) = nufft.H(*nufft(vector / vector.norm()))
+            lipschitz = float(vector.norm())
     mapper = HydraMapper.load_from_checkpoint(args.mapper, map_location='cpu', weights_only=False).cuda().eval()
 
     dataset = DelicsRadialDataset(
@@ -80,11 +86,22 @@ def main() -> None:
         coil_rhs = module.build_coil_rhs(kspace, acquisition, basis, nufft)
         return coil_rhs, module.estimate_initial_csm(coil_rhs)
 
-    def hydra(kspace: torch.Tensor, csm: torch.Tensor, regularization: float) -> torch.Tensor:
-        signatures = low_rank_restoration(
-            kspace[:, :n_timepoints], csm, nufft, regularization, lipschitz, **settings['restoration']
-        )
-        return mapper.predict(signatures, settings['voxel_chunk_size']).reshape(-1, 1, 1, size, size, 2)
+    def hydra(kspace: torch.Tensor, coil_rhs: torch.Tensor, csm: torch.Tensor, regularization: float) -> torch.Tensor:
+        if use_subspace:
+            compressed_rhs, compressed_csm = module.compress_coils(coil_rhs, csm)
+            rhs, normal_op = PINQI.get_normal_equations(compressed_rhs, compressed_csm, module.subspace_gram)
+            scaled_rhs, scaled_normal_op = PINQI.scale_linear_system(rhs, normal_op, module.subspace_gram_scale)
+            signatures = subspace_low_rank_restoration(
+                scaled_rhs, scaled_normal_op, basis, regularization, **restoration_cfg
+            )
+        else:
+            signatures = low_rank_restoration(
+                kspace[:, :n_timepoints], csm, nufft, regularization, lipschitz, **restoration_cfg
+            )
+        maps = mapper.predict(signatures, settings['voxel_chunk_size']).reshape(-1, 1, 1, size, size, 2)
+        for parameter, (lower, upper) in enumerate(module.acquisition_config.relaxation_bounds):
+            maps[..., parameter].clamp_(lower, upper)
+        return maps
 
     tuning_inputs = {
         'train_case_ids': data['train_case_ids'],
@@ -106,9 +123,9 @@ def main() -> None:
         scores = torch.zeros(len(candidates), len(indices))
         for column, index in enumerate(indices):
             batch, mask = load(index)
-            _, csm = calibrate(batch['kspace'])
+            coil_rhs, csm = calibrate(batch['kspace'])
             for candidate, regularization in enumerate(candidates):
-                maps = hydra(batch['kspace'], csm, regularization)
+                maps = hydra(batch['kspace'], coil_rhs, csm, regularization)
                 for parameter, name in enumerate(('reference_t1', 'reference_t2')):
                     error = (maps[:, 0, 0, ..., parameter] - batch[name])[mask].abs().mean()
                     scores[candidate, column] += float(error / batch[name][mask].mean())
@@ -134,7 +151,6 @@ def main() -> None:
         tuned = json.loads((args.output / 'tuning.json').read_text())
         lipschitz = tuned['lipschitz']
         regularization = tuned['regularization']
-    module.setup_acquisition()
     rows, seconds = [], torch.zeros(2, dtype=torch.float64)
     with h5py.File(args.output / 'maps.h5', 'x') as maps_file:
         for index in range(len(dataset)):
@@ -146,7 +162,7 @@ def main() -> None:
             coil_rhs, csm = calibrate(batch['kspace'])
             torch.cuda.synchronize()
             marks.append(time.perf_counter())
-            maps = hydra(batch['kspace'], csm, regularization)
+            maps = hydra(batch['kspace'], coil_rhs, csm, regularization)
             torch.cuda.synchronize()
             marks.append(time.perf_counter())
             seconds += torch.tensor(marks, dtype=torch.float64).diff()
